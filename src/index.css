@@ -1,0 +1,306 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Chakra Petch', system-ui, sans-serif;
+    --font-body: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --ca-bg: #050507;
+    --ca-surface: #0b0b0f;
+    --ca-surface-2: #111117;
+    --ca-border: #3a1216;
+    --ca-red: #e11d2e;
+    --ca-red-bright: #ff2e3d;
+    --ca-red-dark: #5e0d14;
+    --ca-green: #22c55e;
+  }
+
+  html,
+  body {
+    font-family: var(--font-body);
+    background-color: var(--ca-bg);
+    color: #f2f4f8;
+    color-scheme: dark;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, textarea.code-input, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Angular cyber chamfer helpers */
+.cyber-panel {
+  clip-path: polygon(
+    14px 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    14px 100%,
+    0 calc(100% - 14px),
+    0 14px
+  );
+}
+
+.cyber-btn {
+  --cyber-border: #b91c1c;
+  --cyber-fill: linear-gradient(180deg, #1e080b 0%, #0a0406 100%);
+  position: relative;
+  border: 0;
+  background: var(--cyber-border);
+  clip-path: polygon(
+    12px 0,
+    calc(100% - 12px) 0,
+    100% 50%,
+    calc(100% - 12px) 100%,
+    12px 100%,
+    0 50%
+  );
+  isolation: isolate;
+  transition: background-color 150ms ease, opacity 150ms ease;
+}
+
+.cyber-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--cyber-fill);
+  clip-path: polygon(
+    13px 1.5px,
+    calc(100% - 13px) 1.5px,
+    calc(100% - 1.7px) 50%,
+    calc(100% - 13px) calc(100% - 1.5px),
+    13px calc(100% - 1.5px),
+    1.7px 50%
+  );
+  transition: background 150ms ease;
+}
+
+.cyber-btn:not(:disabled):hover {
+  --cyber-border: #ff2e3d;
+  --cyber-fill: linear-gradient(180deg, #2d0b10 0%, #100406 100%);
+}
+
+.cyber-btn-active {
+  --cyber-border: #ff2e3d;
+  --cyber-fill: linear-gradient(180deg, #3a0b10 0%, #190507 100%);
+}
+
+.cyber-btn-green:not(:disabled):hover {
+  --cyber-border: #22c55e;
+  --cyber-fill: linear-gradient(180deg, #0b2314 0%, #06130b 100%);
+}
+
+.cyber-btn-sm {
+  --cyber-border: #8a151f;
+  --cyber-fill: #120709;
+  position: relative;
+  border: 0;
+  background: var(--cyber-border);
+  clip-path: polygon(
+    7px 0,
+    calc(100% - 7px) 0,
+    100% 7px,
+    100% calc(100% - 7px),
+    calc(100% - 7px) 100%,
+    7px 100%,
+    0 calc(100% - 7px),
+    0 7px
+  );
+  isolation: isolate;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.cyber-btn-sm::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--cyber-fill);
+  clip-path: polygon(
+    7.4px 1px,
+    calc(100% - 7.4px) 1px,
+    calc(100% - 1px) 7.4px,
+    calc(100% - 1px) calc(100% - 7.4px),
+    calc(100% - 7.4px) calc(100% - 1px),
+    7.4px calc(100% - 1px),
+    1px calc(100% - 7.4px),
+    1px 7.4px
+  );
+  transition: background 150ms ease;
+}
+
+button.cyber-btn-sm:not(:disabled):hover {
+  --cyber-border: #ff2e3d;
+  --cyber-fill: #1f090d;
+}
+
+.cyber-btn-sm-muted {
+  --cyber-border: #4a1e22;
+  --cyber-fill: #0b080a;
+}
+
+.cyber-btn-sm-active {
+  --cyber-border: #b91c1c;
+  --cyber-fill: #24080c;
+}
+
+.cyber-card-border {
+  position: relative;
+  background: linear-gradient(180deg, rgba(24, 10, 12, 0.96) 0%, rgba(10, 10, 14, 0.98) 100%);
+  border: 1px solid #8a151f;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 65, 80, 0.22),
+    0 0 18px rgba(180, 18, 30, 0.14);
+}
+
+.cyber-card-border-subtle {
+  background: #09090d;
+  border: 1px solid #351216;
+}
+
+.cyber-card-border-green {
+  background: linear-gradient(180deg, rgba(10, 24, 15, 0.96) 0%, rgba(7, 13, 10, 0.98) 100%);
+  border: 1px solid #1f7a44;
+  box-shadow: inset 0 1px 0 rgba(74, 222, 128, 0.18);
+}
+
+/* Custom accent intensity toggles controlled via data-accent on root */
+[data-accent='subtle'] .cyber-card-border {
+  border-color: #55161c;
+  box-shadow: none;
+}
+
+[data-accent='sharp'] .cyber-card-border {
+  border-color: #d91e2e;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 70, 85, 0.35),
+    0 0 22px rgba(225, 29, 46, 0.24);
+}
+
+/* Sleek crimson-tinted dark scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #07070a;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(185, 28, 28, 0.42);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(225, 29, 46, 0.72);
+}
+
+/* Reference-matched crimson/amber/cyan syntax highlighting for highlight.js */
+.hljs {
+  color: #f3f4f6;
+  background: transparent;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: #6b7280;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-name {
+  color: #ff4554;
+}
+
+.hljs-built_in {
+  color: #f87171;
+}
+
+.hljs-string,
+.hljs-doctag,
+.hljs-meta .hljs-string {
+  color: #f5b971;
+}
+
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet {
+  color: #67e8f9;
+}
+
+.hljs-title,
+.hljs-section,
+.hljs-title.function_ {
+  color: #fbbf24;
+}
+
+.hljs-type,
+.hljs-title.class_,
+.hljs-class .hljs-title {
+  color: #f8fafc;
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-params {
+  color: #fca5a5;
+}
+
+.hljs-regexp,
+.hljs-link,
+.hljs-deletion {
+  color: #ff5b69;
+}
+
+.hljs-addition {
+  color: #4ade80;
+}
+
+.hljs-operator,
+.hljs-punctuation {
+  color: #d1d5db;
+}
+
+.hljs-meta {
+  color: #f87171;
+}
+
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.hljs-strong {
+  font-weight: 600;
+}
+
+/* Soft edge fade masks for the cropped branding artwork */
+.hood-mask {
+  mask-image: linear-gradient(to right, black 58%, transparent 100%),
+    linear-gradient(to bottom, black 72%, transparent 100%);
+  mask-composite: intersect;
+  -webkit-mask-image: linear-gradient(to right, black 58%, transparent 100%),
+    linear-gradient(to bottom, black 72%, transparent 100%);
+  -webkit-mask-composite: source-in;
+}
+
+.chains-mask {
+  mask-image: linear-gradient(to top, black 75%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, black 75%, transparent 100%);
+}

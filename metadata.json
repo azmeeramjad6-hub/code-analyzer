@@ -1,0 +1,6 @@
+{
+  "name": "OmniScope",
+  "description": "Advanced AI code analysis, debugging, automated repair, optimization, and defensive security auditing workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
