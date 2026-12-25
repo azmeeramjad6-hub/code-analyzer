@@ -10,6 +10,7 @@ import { runLocalStaticRules } from './staticAnalyzer';
 import { buildProjectChunks, splitOversizedFile } from './chunker';
 import { compareAnalysisResults } from './compareUtils';
 import { computeNextLineIndent, detectFoldRanges, formatCodeSimple } from './editorUtils';
+import { applySnippetFixAtLine } from './issueValidator';
 import type { AnalysisResult, ProjectFile } from './types';
 
 test('detectLanguageByFileName identifies common extensions and special files', () => {
@@ -287,4 +288,46 @@ test('editorUtils detects fold ranges, formats JSON/JS, and computes auto-indent
   assert.equal(computeNextLineIndent('def foo():', 'python', 4), '    ');
   assert.equal(computeNextLineIndent('function x() {', 'javascript', 2), '  ');
   assert.equal(formatCodeSimple('{"a":1,"b":2}', 'json', 2), '{\n  "a": 1,\n  "b": 2\n}\n');
+});
+
+test('applySnippetFixAtLine targets the right line and rejects ambiguous duplicates', () => {
+  const code = [
+    'def first():',
+    '    x = val / 0',
+    '    return x',
+    'def mid():',
+    '    a = 1',
+    '    b = 2',
+    '    c = 3',
+    '    d = 4',
+    '    e = 5',
+    'def second():',
+    '    x = val / 0',
+    '    return x',
+  ].join('\n');
+
+  // Targets line 11 specifically without touching line 2
+  const targeted = applySnippetFixAtLine(code, 'x = val / 0', 'x = 0', 11);
+  assert.equal(targeted.ok, true);
+  assert.equal(targeted.appliedLine, 11);
+  const lines = targeted.content.split('\n');
+  assert.equal(lines[1], '    x = val / 0');
+  assert.equal(lines[10], '    x = 0');
+
+  // Refuses blind replacement when duplicate snippet has no line hint
+  const ambiguous = applySnippetFixAtLine(code, 'x = val / 0', 'x = 0', null);
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.reason, 'ambiguous');
+  assert.equal(ambiguous.content, code);
+
+  // Refuses when snippet was changed / missing
+  const missing = applySnippetFixAtLine(code, 'does_not_exist()', 'fixed()', 1);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'not-found');
+
+  // Replaces unique match cleanly even without line hint
+  const unique = applySnippetFixAtLine(code, 'a = 1', 'a = 42', null);
+  assert.equal(unique.ok, true);
+  assert.equal(unique.appliedLine, 5);
+  assert.ok(unique.content.includes('a = 42'));
 });

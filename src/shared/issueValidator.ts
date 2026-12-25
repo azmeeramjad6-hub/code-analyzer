@@ -128,6 +128,85 @@ export function auditGeneratedFixSecurity(original: ProjectFile, candidateConten
     warnings.push('SAFETY WARNING: Proposed fix removed safe database connection cleanup (with/finally close).');
   }
 
+  // Flag duplicate registration overwrite if register assigns into user map without membership check
+  if (
+    /\b(?:def|function|async\s+function)\s+(?:register(?:_user)?|signup|create_user|add_user)\s*\(/i.test(candidateContent) &&
+    /\b(?:users|accounts|user_db|members)\s*\[\s*(?:username|user|email)\s*\]\s*=/.test(candidateContent) &&
+    !/\b(?:in\s+(?:users|accounts|user_db|members)|\.get\s*\(|\.has\s*\(|already\s+exists)/i.test(candidateContent)
+  ) {
+    warnings.push(
+      'SECURITY WARNING: Proposed fix allows duplicate username registration to overwrite an existing account.'
+    );
+  }
+
+  // Flag unhandled Argon2 verify() calls
+  if (
+    /\b(?:ph|hasher|password_hasher|argon2)\s*\.\s*verify\s*\(/.test(candidateContent) &&
+    !/\b(?:VerifyMismatchError|VerificationError|InvalidHash(?:Error)?|except\s+Exception|catch\s*\()/i.test(
+      candidateContent
+    )
+  ) {
+    warnings.push(
+      'SAFETY WARNING: Proposed fix calls Argon2 verify() without catching VerifyMismatchError / VerificationError.'
+    );
+  }
+
+  // Flag financial debit/transfer/deposit without amount > 0 or insufficient funds guard (per function)
+  const candLines = candidateContent.split('\n');
+  for (let i = 0; i < candLines.length; i += 1) {
+    const header = candLines[i];
+    const mFin = header.match(
+      /\b(?:def|function|async\s+function)\s+(deposit|withdraw|transfer|pay|charge|refund|debit|credit|process_payment|update_balance|send_money)\s*\([^)]*(?:amount|amt)/i
+    );
+    if (!mFin) continue;
+    const fnName = mFin[1];
+    const baseIndent = header.match(/^(\s*)/)?.[1].length ?? 0;
+    const bodyLines = [header];
+    for (let j = i + 1; j < candLines.length && j < i + 100; j += 1) {
+      const next = candLines[j];
+      const nextTrim = next.trim();
+      const nextIndent = next.match(/^(\s*)/)?.[1].length ?? 0;
+      if (
+        nextTrim &&
+        ((original.language === 'python' && nextIndent <= baseIndent && /^(?:def|async\s+def|class)\s+/.test(nextTrim)) ||
+          (original.language !== 'python' && /^\s*(?:export\s+)?(?:async\s+)?function\s+/.test(next)))
+      ) {
+        break;
+      }
+      bodyLines.push(next);
+    }
+    const fnBody = bodyLines.join('\n');
+    if (!/\bamount\s*<=?\s*0|\bamount\s*<\s*0|amt\s*<=?\s*0/.test(fnBody)) {
+      warnings.push(
+        `SAFETY WARNING: Proposed fix lacks negative/zero amount validation in '${fnName}()'.`
+      );
+    }
+    if (
+      /^(?:withdraw|transfer|pay|charge|debit|send_money|process_payment)$/i.test(fnName) &&
+      !/(?:amount\s*>\s*(?:balance|funds|available)|(?:balance|funds|available)\s*<\s*amount|(?:balance|funds)\s*-\s*amount\s*<\s*0|insufficient)/i.test(
+        fnBody
+      )
+    ) {
+      warnings.push(
+        `SAFETY WARNING: Proposed fix lacks an insufficient-funds check in '${fnName}()' before deducting balance.`
+      );
+    }
+  }
+
+  // Flag in-memory storage falsely labeled as persistent/permanent
+  if (
+    /^(?:[ \t]*(?:const|let|var)\s+)?(?:users|accounts|user_db|balances|orders)\s*=\s*(?:\{\}|new\s+Map\s*\(\)|\[\])/m.test(
+      candidateContent
+    ) &&
+    /(?:#|\/\/|"""|''').*\b(?:permanent(?:ly)?|persistent(?:ly)?|saved\s+to\s+disk|durable\s+storage)\b/i.test(
+      candidateContent
+    )
+  ) {
+    warnings.push(
+      'SAFETY WARNING: Proposed fix describes volatile in-memory dictionary/map storage as persistent/permanent.'
+    );
+  }
+
   return warnings;
 }
 
@@ -263,4 +342,76 @@ export function mergeUniqueIssues(primary: CodeIssue[], secondary: CodeIssue[]):
     }
   }
   return merged;
+}
+
+export interface SnippetReplaceResult {
+  ok: boolean;
+  content: string;
+  reason?: 'empty' | 'not-found' | 'ambiguous';
+  appliedLine?: number;
+}
+
+/**
+ * Replaces a snippet safely using exact occurrence matching anchored to the reported line number.
+ * Refuses blind replacement when multiple occurrences exist and no nearby line match uniquely identifies it.
+ */
+export function applySnippetFixAtLine(
+  content: string,
+  problematicCode: string,
+  correctedCode: string,
+  lineNumber: number | null
+): SnippetReplaceResult {
+  if (!problematicCode) {
+    return { ok: false, content, reason: 'empty' };
+  }
+
+  const occurrences: Array<{ index: number; line: number }> = [];
+  let cursor = 0;
+  while (cursor <= content.length - problematicCode.length) {
+    const found = content.indexOf(problematicCode, cursor);
+    if (found === -1) break;
+    const line = content.slice(0, found).split('\n').length;
+    occurrences.push({ index: found, line });
+    cursor = found + Math.max(1, problematicCode.length);
+  }
+
+  if (occurrences.length === 0) {
+    // Safe fallback: match trimmed single-line snippet anchored to the reported line number
+    const trimmedNeedle = problematicCode.trim();
+    if (trimmedNeedle.length >= 3 && !trimmedNeedle.includes('\n') && typeof lineNumber === 'number' && Number.isFinite(lineNumber)) {
+      const fileLines = content.split('\n');
+      const idx = Math.round(lineNumber) - 1;
+      if (idx >= 0 && idx < fileLines.length && fileLines[idx].trim() === trimmedNeedle) {
+        const leadingIndent = fileLines[idx].match(/^(\s*)/)?.[1] ?? '';
+        const replacementLine = `${leadingIndent}${correctedCode.trimStart()}`;
+        fileLines[idx] = replacementLine;
+        return { ok: true, content: fileLines.join('\n'), appliedLine: idx + 1 };
+      }
+    }
+    return { ok: false, content, reason: 'not-found' };
+  }
+
+  let chosen: { index: number; line: number } | null = null;
+  if (occurrences.length === 1) {
+    chosen = occurrences[0];
+  } else if (typeof lineNumber === 'number' && Number.isFinite(lineNumber)) {
+    const ranked = occurrences
+      .map((o) => ({ ...o, distance: Math.abs(o.line - lineNumber) }))
+      .sort((a, b) => a.distance - b.distance);
+    // Accept unique closest occurrence within 5 lines of the reported issue line.
+    if (ranked[0].distance <= 5 && (ranked.length === 1 || ranked[0].distance < ranked[1].distance)) {
+      chosen = ranked[0];
+    } else {
+      return { ok: false, content, reason: 'ambiguous' };
+    }
+  } else {
+    return { ok: false, content, reason: 'ambiguous' };
+  }
+
+  const nextContent =
+    content.slice(0, chosen.index) +
+    correctedCode +
+    content.slice(chosen.index + problematicCode.length);
+
+  return { ok: true, content: nextContent, appliedLine: chosen.line };
 }

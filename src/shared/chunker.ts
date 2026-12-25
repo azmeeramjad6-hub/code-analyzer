@@ -1,5 +1,5 @@
-import type { ProjectFile, ProjectGraph } from './types';
-import { DEFAULT_CHUNK_MAX_BYTES, DEFAULT_CHUNK_MAX_FILES } from './validation';
+import type { ProjectFile, ProjectGraph } from './types.ts';
+import { DEFAULT_CHUNK_MAX_BYTES, DEFAULT_CHUNK_MAX_FILES } from './validation.ts';
 
 export interface ProjectChunk {
   index: number;

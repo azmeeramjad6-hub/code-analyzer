@@ -21,11 +21,16 @@ import { CodeEditor } from './components/CodeEditor';
 import { IssueList } from './components/IssueList';
 import { DiffViewer } from './components/DiffViewer';
 import { ReportView } from './components/ReportView';
+import { CodeAskBar } from './components/CodeAskBar';
 import { HistoryView } from './components/HistoryView';
 import { SettingsView, type RuntimeHealthInfo } from './components/SettingsView';
 import { buildProjectChunks } from './shared/chunker';
 import { compareAnalysisResults } from './shared/compareUtils';
-import { hasFileChangedSinceAnalysis } from './shared/issueValidator';
+import {
+  applySnippetFixAtLine,
+  hasFileChangedSinceAnalysis,
+  mergeUniqueIssues,
+} from './shared/issueValidator';
 import { detectLanguage } from './shared/languageDetect';
 import { analyzeProjectGraph } from './shared/projectGraph';
 import { computeHealthScore, formatReportMarkdown } from './shared/reportUtils';
@@ -49,14 +54,10 @@ import {
   isLikelyBinaryContent,
   sanitizeProjectPath,
 } from './shared/validation';
-import { OwnerLoginGate } from './components/OwnerLoginGate';
-import {
-  authFetch,
-  clearMemorySessionToken,
-  onUnauthorizedResponse,
-} from './utils/authClient';
+import { authFetch } from './utils/authClient';
 import { highlightCodeToNodes } from './utils/highlight';
 import {
+  copyTextSafe,
   downloadRepairedZip,
   fileToBase64,
   readFileAsText,
@@ -108,16 +109,14 @@ function makeUniqueFile(path: string, content: string): ProjectFile {
   };
 }
 
-function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
+function CodeAnalyzerDashboard() {
   const [navSection, setNavSection] = useState<NavSection>('home');
   const [resultTab, setResultTab] = useState<ResultTab>('findings');
 
-  const initialSample = SAMPLE_PROJECTS[0];
-  const [files, setFiles] = useState<ProjectFile[]>(() =>
-    initialSample.files.map((f) => ({ ...f, originalContent: f.content }))
-  );
-  const [activeFileId, setActiveFileId] = useState<string | null>(initialSample.files[0]?.id ?? null);
-  const [errorLog, setErrorLog] = useState<string>(initialSample.errorLog);
+  const [initialFile] = useState<ProjectFile>(() => makeUniqueFile('main.py', ''));
+  const [files, setFiles] = useState<ProjectFile[]>(() => [initialFile]);
+  const [activeFileId, setActiveFileId] = useState<string | null>(initialFile.id);
+  const [errorLog, setErrorLog] = useState<string>('');
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
 
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
@@ -150,6 +149,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
 
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const draggingSplitRef = useRef(false);
+  const inFlightRequestIdRef = useRef(0);
 
   const showNotice = useCallback((kind: 'error' | 'info' | 'success', text: string) => {
     setNotice({ kind, text });
@@ -254,24 +254,32 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
   }, []);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setRedoStack((r) => [...r, cloneFiles(files)]);
-      setFiles(last);
-      return prev.slice(0, -1);
-    });
-  }, [files]);
+    if (undoStack.length === 0) return;
+    const last = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((r) => [...r.slice(-(MAX_UNDO_STEPS - 1)), cloneFiles(files)]);
+    setFiles(last);
+    // Clear applied markers so restored files can safely re-apply fixes.
+    setAnalysisResult((prev) =>
+      prev
+        ? {
+            ...prev,
+            issues: prev.issues.map((i) => (i.applied ? { ...i, applied: false } : i)),
+            correctedFiles: prev.correctedFiles.map((c) => (c.applied ? { ...c, applied: false } : c)),
+          }
+        : prev
+    );
+    showNotice('info', 'Restored previous code snapshot.');
+  }, [undoStack, files, showNotice]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev[prev.length - 1];
-      setUndoStack((u) => [...u, cloneFiles(files)]);
-      setFiles(next);
-      return prev.slice(0, -1);
-    });
-  }, [files]);
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((u) => [...u.slice(-(MAX_UNDO_STEPS - 1)), cloneFiles(files)]);
+    setFiles(next);
+    showNotice('info', 'Re-applied undone code change.');
+  }, [redoStack, files, showNotice]);
 
   const handleUpdateContent = (content: string) => {
     if (!activeFile) return;
@@ -330,7 +338,11 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
         languages: result.languagesDetected,
         appliedFixesCount,
         verificationStatus:
-          result.testingStatus.verifiedItems.length > 0 ? 'syntax-checked' : 'ai-suggested',
+          result.fixValidation?.finalFixConfidence === 'VERIFIED'
+            ? 'verified'
+            : result.testingStatus.verifiedItems.length > 0
+            ? 'syntax-checked'
+            : 'ai-suggested',
         files: cloneFiles(currentFiles),
         errorLog,
         result,
@@ -343,10 +355,12 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
   const runStaticScan = useCallback(
     async (targetFiles?: ProjectFile[]) => {
       const list = targetFiles ?? files;
-      if (list.length === 0) {
-        showNotice('error', 'Load or paste at least one source file first.');
+      if (list.length === 0 || list.every((f) => f.content.trim().length === 0)) {
+        showNotice('error', 'Paste or upload code before running a scan.');
         return;
       }
+      const requestId = inFlightRequestIdRef.current + 1;
+      inFlightRequestIdRef.current = requestId;
       setIsAnalyzing(true);
       setActiveAction('static');
       setProgressText('Running local static syntax & rule checks...');
@@ -358,6 +372,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
           body: JSON.stringify({ mode: 'analyze', files: list, errorLog }),
         });
         const data = await resp.json();
+        if (inFlightRequestIdRef.current !== requestId) return;
         if (!resp.ok) {
           showNotice('error', data.error || 'Static scan failed.');
           return;
@@ -368,11 +383,15 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
         saveToHistory(res, list);
         showNotice('success', `Static scan complete: ${res.issues.length} issue(s) found.`);
       } catch (err) {
-        showNotice('error', err instanceof Error ? err.message : 'Network error during static scan.');
+        if (inFlightRequestIdRef.current === requestId) {
+          showNotice('error', err instanceof Error ? err.message : 'Network error during static scan.');
+        }
       } finally {
-        setIsAnalyzing(false);
-        setActiveAction(null);
-        setProgressText(null);
+        if (inFlightRequestIdRef.current === requestId) {
+          setIsAnalyzing(false);
+          setActiveAction(null);
+          setProgressText(null);
+        }
       }
     },
     [errorLog, files, saveToHistory, showNotice]
@@ -419,15 +438,22 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
     }
 
     pushUndoSnapshot(files);
-    const merged = [...incoming];
+    const mergedMap = new Map<string, ProjectFile>();
+    const hasOnlyEmptyPlaceholder =
+      files.length === 1 && files[0].content.trim().length === 0 && files[0].path === 'main.py';
+    if (!hasOnlyEmptyPlaceholder) {
+      for (const f of files) mergedMap.set(f.path, f);
+    }
+    for (const f of incoming) mergedMap.set(f.path, f);
+    const merged = Array.from(mergedMap.values());
     setFiles(merged);
-    setActiveFileId(merged[0].id);
+    setActiveFileId(incoming[0].id);
     setHighlightedLine(null);
     setAnalysisResult(null);
     setPendingResume(null);
     showNotice(
       'success',
-      `Loaded ${incoming.length} file(s)${skipped.length > 0 ? ` (${skipped.length} skipped)` : ''}.`
+      `Added ${incoming.length} file(s)${skipped.length > 0 ? ` (${skipped.length} skipped)` : ''} — ${merged.length} total in workspace.`
     );
     if (settings.autoStaticOnEdit) {
       void runStaticScan(merged);
@@ -488,7 +514,98 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
     for (const c of acc.correctedFiles) correctedMap.set(c.path, c);
     for (const c of next.correctedFiles) correctedMap.set(c.path, c);
 
-    const issues = [...acc.issues, ...next.issues];
+    const issues = mergeUniqueIssues(acc.issues, next.issues);
+    const confidenceRank: Record<string, number> = {
+      FAILED: 0,
+      UNVERIFIED: 1,
+      'PARTIALLY VERIFIED': 2,
+      VERIFIED: 3,
+    };
+    const statusRank: Record<string, number> = { failed: 0, warnings: 1, passed: 2 };
+    const mergedFixValidation: AnalysisResult['fixValidation'] =
+      acc.fixValidation && next.fixValidation
+        ? {
+            originalIssuesDetected: mergeUniqueIssues(
+              acc.fixValidation.originalIssuesDetected,
+              next.fixValidation.originalIssuesDetected
+            ),
+            issuesResolved: mergeUniqueIssues(acc.fixValidation.issuesResolved, next.fixValidation.issuesResolved),
+            issuesRemaining: mergeUniqueIssues(acc.fixValidation.issuesRemaining, next.fixValidation.issuesRemaining),
+            newIssuesIntroduced: mergeUniqueIssues(
+              acc.fixValidation.newIssuesIntroduced,
+              next.fixValidation.newIssuesIntroduced
+            ),
+            codeIntegrityStatus:
+              statusRank[next.fixValidation.codeIntegrityStatus.status] <
+              statusRank[acc.fixValidation.codeIntegrityStatus.status]
+                ? next.fixValidation.codeIntegrityStatus
+                : acc.fixValidation.codeIntegrityStatus,
+            securityValidationStatus:
+              statusRank[next.fixValidation.securityValidationStatus.status] <
+              statusRank[acc.fixValidation.securityValidationStatus.status]
+                ? next.fixValidation.securityValidationStatus
+                : acc.fixValidation.securityValidationStatus,
+            runtimeTestsPerformed: {
+              executed: acc.fixValidation.runtimeTestsPerformed.executed || next.fixValidation.runtimeTestsPerformed.executed,
+              environment: next.fixValidation.runtimeTestsPerformed.environment,
+              summary: `${acc.fixValidation.runtimeTestsPerformed.summary} ${next.fixValidation.runtimeTestsPerformed.summary}`.trim(),
+              tests: [
+                ...acc.fixValidation.runtimeTestsPerformed.tests,
+                ...next.fixValidation.runtimeTestsPerformed.tests,
+              ],
+            },
+            staticAnalysisResults: {
+              originalStaticCount:
+                acc.fixValidation.staticAnalysisResults.originalStaticCount +
+                next.fixValidation.staticAnalysisResults.originalStaticCount,
+              correctedStaticCount:
+                acc.fixValidation.staticAnalysisResults.correctedStaticCount +
+                next.fixValidation.staticAnalysisResults.correctedStaticCount,
+              syntaxPassedCount:
+                acc.fixValidation.staticAnalysisResults.syntaxPassedCount +
+                next.fixValidation.staticAnalysisResults.syntaxPassedCount,
+              syntaxFailedCount:
+                acc.fixValidation.staticAnalysisResults.syntaxFailedCount +
+                next.fixValidation.staticAnalysisResults.syntaxFailedCount,
+              syntaxUnsupportedCount:
+                acc.fixValidation.staticAnalysisResults.syntaxUnsupportedCount +
+                next.fixValidation.staticAnalysisResults.syntaxUnsupportedCount,
+              checks: [
+                ...acc.fixValidation.staticAnalysisResults.checks,
+                ...next.fixValidation.staticAnalysisResults.checks,
+              ],
+            },
+            originalBehaviorPreservation: (() => {
+              const behaviorRank: Record<
+                'incomplete' | 'behavior-changed' | 'modified-safely' | 'preserved',
+                number
+              > = {
+                incomplete: 0,
+                'behavior-changed': 1,
+                'modified-safely': 2,
+                preserved: 3,
+              };
+              return behaviorRank[next.fixValidation.originalBehaviorPreservation.status] <
+                behaviorRank[acc.fixValidation.originalBehaviorPreservation.status]
+                ? next.fixValidation.originalBehaviorPreservation
+                : acc.fixValidation.originalBehaviorPreservation;
+            })(),
+            reanalysisAttempts: Math.max(acc.fixValidation.reanalysisAttempts, next.fixValidation.reanalysisAttempts),
+            repairRetriesUsed: acc.fixValidation.repairRetriesUsed + next.fixValidation.repairRetriesUsed,
+            reanalysisEngine:
+              acc.fixValidation.reanalysisEngine === 'static-only' ||
+              next.fixValidation.reanalysisEngine === 'static-only'
+                ? 'static-only'
+                : 'ai+static',
+            finalFixConfidence:
+              confidenceRank[next.fixValidation.finalFixConfidence] <
+              confidenceRank[acc.fixValidation.finalFixConfidence]
+                ? next.fixValidation.finalFixConfidence
+                : acc.fixValidation.finalFixConfidence,
+            confidenceReason: `${acc.fixValidation.confidenceReason} | ${next.fixValidation.confidenceReason}`,
+          }
+        : next.fixValidation ?? acc.fixValidation;
+
     return {
       ...acc,
       timestamp: next.timestamp,
@@ -498,6 +615,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
       missingContextQuestions: Array.from(new Set([...acc.missingContextQuestions, ...next.missingContextQuestions])),
       issues,
       correctedFiles: Array.from(correctedMap.values()),
+      fixValidation: mergedFixValidation,
       securityHighlights: Array.from(new Set([...acc.securityHighlights, ...next.securityHighlights])),
       performanceHighlights: Array.from(new Set([...acc.performanceHighlights, ...next.performanceHighlights])),
       architectureNotes: [...acc.architectureNotes, ...next.architectureNotes],
@@ -517,15 +635,20 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
     mode: AnalysisMode,
     options?: { customFocus?: string; isRunAgain?: boolean; resume?: typeof pendingResume }
   ) => {
-    if (files.length === 0) {
-      showNotice('error', 'Upload or paste at least one file before running analysis.');
+    if (isAnalyzing) return;
+    if (files.length === 0 || files.every((f) => f.content.trim().length === 0)) {
+      showNotice('error', 'Paste or upload code before running analysis.');
       return;
     }
+
+    const requestId = inFlightRequestIdRef.current + 1;
+    inFlightRequestIdRef.current = requestId;
 
     setNavSection('home');
     setIsAnalyzing(true);
     setActiveAction(mode);
     setNotice(null);
+    setPendingOverwriteFiles(null);
 
     const compareBaseline = options?.resume
       ? options.resume.compareBaseline
@@ -537,13 +660,15 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
       setBaselineResult(analysisResult);
     }
 
-    const graph = analyzeProjectGraph(files);
-    const chunks = options?.resume?.chunks ?? buildProjectChunks(files, graph);
+    const snapshotFiles = cloneFiles(files);
+    const graph = analyzeProjectGraph(snapshotFiles);
+    const chunks = options?.resume?.chunks ?? buildProjectChunks(snapshotFiles, graph);
     const startIndex = options?.resume?.nextChunkIndex ?? 0;
     let accumulated: AnalysisResult | null = options?.resume?.accumulated ?? null;
 
     try {
       for (let i = startIndex; i < chunks.length; i += 1) {
+        if (inFlightRequestIdRef.current !== requestId) return;
         const chunk = chunks[i];
         setProgressText(
           chunks.length > 1
@@ -551,7 +676,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
             : mode === 'debug'
             ? 'Tracing root causes and failure sequences...'
             : mode === 'fix'
-            ? 'Generating structure-preserving fixes...'
+            ? 'Generating fixes, re-analyzing, and validating...'
             : mode === 'security'
             ? 'Auditing security vulnerabilities...'
             : mode === 'optimize'
@@ -572,7 +697,8 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
             chunkContext: chunks.length > 1 ? chunk.contextSummary : undefined,
           }),
         });
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
+        if (inFlightRequestIdRef.current !== requestId) return;
 
         if (!resp.ok) {
           if (accumulated) {
@@ -590,7 +716,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
               accumulated,
               compareBaseline,
             });
-            showNotice('error', `Paused at chunk ${i + 1}/${chunks.length}: ${data.error}. Click Continue Analysis to resume.`);
+            showNotice('error', `Paused at chunk ${i + 1}/${chunks.length}: ${data.error || 'Request failed'}. Click Continue Analysis to resume.`);
           } else if (data.fallbackStaticResult) {
             setAnalysisResult(data.fallbackStaticResult as AnalysisResult);
             setResultTab('findings');
@@ -605,7 +731,9 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
         accumulated = accumulated ? mergeChunkResults(accumulated, chunkResult) : chunkResult;
         accumulated.projectGraph = graph;
         accumulated.projectLabel =
-          files.length === 1 ? files[0].path : `${files[0].path.split('/')[0] || 'Project'} (${files.length} files)`;
+          snapshotFiles.length === 1
+            ? snapshotFiles[0].path
+            : `${snapshotFiles[0].path.split('/')[0] || 'Project'} (${snapshotFiles.length} files)`;
         accumulated.chunkProgress =
           chunks.length > 1
             ? {
@@ -615,6 +743,8 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
               }
             : undefined;
       }
+
+      if (inFlightRequestIdRef.current !== requestId) return;
 
       if (accumulated) {
         if (options?.isRunAgain && compareBaseline) {
@@ -629,59 +759,94 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
             ? 'diff'
             : 'findings'
         );
-        saveToHistory(accumulated, files);
+        saveToHistory(accumulated, snapshotFiles);
         showNotice(
           'success',
           options?.isRunAgain && accumulated.comparison
             ? `Re-analysis complete: ${accumulated.comparison.fixedIssues.length} fixed, ${accumulated.comparison.remainingIssues.length} remaining, ${accumulated.comparison.newIssues.length} new.`
-            : `${mode === 'fix' ? 'Auto Fix' : mode === 'debug' ? 'Debug' : 'Analysis'} complete: ${accumulated.issues.length} finding(s).`
+            : `${mode === 'fix' ? 'Auto Fix' : mode === 'debug' ? 'Debug' : 'One-pass analysis'} complete: ${accumulated.issues.length} finding(s)${accumulated.correctedFiles.length > 0 ? `, ${accumulated.correctedFiles.length} fix file(s) ready to apply` : ''}.`
         );
       }
     } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Network error during analysis.');
+      if (inFlightRequestIdRef.current === requestId) {
+        showNotice('error', err instanceof Error ? err.message : 'Network error during analysis.');
+      }
     } finally {
-      setIsAnalyzing(false);
-      setActiveAction(null);
-      setProgressText(null);
+      if (inFlightRequestIdRef.current === requestId) {
+        setIsAnalyzing(false);
+        setActiveAction(null);
+        setProgressText(null);
+      }
     }
   };
 
+  const findWorkspaceFileForFixPath = (targetPath: string): ProjectFile | undefined => {
+    const cleaned = targetPath.replace(/^\.\//, '');
+    return (
+      files.find((f) => f.path === targetPath || f.path === cleaned) ??
+      files.find((f) => f.name === cleaned || f.path.endsWith(`/${cleaned}`))
+    );
+  };
+
   const handleApplyCorrectedFile = (path: string, content: string, force = false) => {
-    const currentFile = files.find((f) => f.path === path);
+    const currentFile = findWorkspaceFileForFixPath(path);
+    if (!currentFile) {
+      showNotice('error', `File ${path} is not open in the workspace.`);
+      return;
+    }
     const meta = analysisResult?.correctedFiles.find((c) => c.path === path);
-    if (!force && currentFile && hasFileChangedSinceAnalysis(currentFile.content, meta?.baseHash)) {
+    if (!force && meta?.applied && currentFile.content === content) {
+      showNotice('info', `Fix for ${currentFile.path} is already applied. Click Run Again to re-check.`);
+      return;
+    }
+    if (!force && hasFileChangedSinceAnalysis(currentFile.content, meta?.baseHash)) {
+      setPendingOverwriteFiles([currentFile.path]);
       setResultTab('diff');
-      showNotice('info', `${path} was modified after analysis ran. Review the diff and confirm Overwrite Anyway to apply.`);
+      showNotice('info', `${currentFile.path} was modified after analysis ran. Review the diff and confirm Overwrite Anyway to apply.`);
       return;
     }
 
     pushUndoSnapshot(files);
     const nextFiles = files.map((f) =>
-      f.path === path ? { ...f, content, sizeBytes: new Blob([content]).size } : f
+      f.id === currentFile.id ? { ...f, content, sizeBytes: new Blob([content]).size } : f
     );
     setFiles(nextFiles);
     setPendingOverwriteFiles(null);
     if (analysisResult) {
       const updated: AnalysisResult = {
         ...analysisResult,
-        issues: analysisResult.issues.map((i) => (i.fileName === path ? { ...i, applied: true } : i)),
+        issues: analysisResult.issues.map((i) =>
+          i.fileName === currentFile.path || i.fileName === currentFile.name || i.fileName === path
+            ? { ...i, applied: true }
+            : i
+        ),
         correctedFiles: analysisResult.correctedFiles.map((c) =>
-          c.path === path ? { ...c, baseHash: undefined } : c
+          c.path === path ? { ...c, baseHash: undefined, applied: true } : c
         ),
       };
       setAnalysisResult(updated);
       saveToHistory(updated, nextFiles, updated.issues.filter((i) => i.applied).length);
     }
-    showNotice('success', `Applied fix to ${path}. Use Undo anytime or click Run Again to verify.`);
+    showNotice('success', `Applied fix to ${currentFile.path}. Use Undo anytime or click Run Again to verify.`);
   };
 
   const handleApplyAllFixes = (force = false) => {
     if (!analysisResult) return;
     if (analysisResult.correctedFiles.length > 0) {
+      const pendingFixes = analysisResult.correctedFiles.filter((cf) => {
+        const current = findWorkspaceFileForFixPath(cf.path);
+        if (!current) return false;
+        return force || !cf.applied || current.content !== cf.content;
+      });
+      if (pendingFixes.length === 0) {
+        showNotice('info', 'All generated fixes are already applied. Click Run Again to verify.');
+        return;
+      }
+
       if (!force) {
-        const flaggedPaths = analysisResult.correctedFiles
+        const flaggedPaths = pendingFixes
           .filter((cf) => {
-            const current = files.find((f) => f.path === cf.path);
+            const current = findWorkspaceFileForFixPath(cf.path);
             const modified = current && hasFileChangedSinceAnalysis(current.content, cf.baseHash);
             const badSyntax = cf.syntaxStatus === 'failed';
             const badSecurity = cf.validationWarnings?.some(
@@ -701,50 +866,77 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
         }
       }
 
+      const appliedFileIds = new Set<string>();
+      const appliedPaths = new Set<string>();
+      const nextFiles = files.map((f) => {
+        const match = pendingFixes.find((cf) => findWorkspaceFileForFixPath(cf.path)?.id === f.id);
+        if (!match) return f;
+        appliedFileIds.add(f.id);
+        appliedPaths.add(match.path);
+        return { ...f, content: match.content, sizeBytes: new Blob([match.content]).size };
+      });
+      if (appliedFileIds.size === 0) {
+        showNotice('info', 'No matching workspace files found for generated fixes.');
+        return;
+      }
+
       pushUndoSnapshot(files);
-      const fixMap = new Map(analysisResult.correctedFiles.map((f) => [f.path, f.content]));
-      const nextFiles = files.map((f) =>
-        fixMap.has(f.path)
-          ? { ...f, content: fixMap.get(f.path)!, sizeBytes: new Blob([fixMap.get(f.path)!]).size }
-          : f
-      );
       setFiles(nextFiles);
       setPendingOverwriteFiles(null);
       const updated: AnalysisResult = {
         ...analysisResult,
-        issues: analysisResult.issues.map((i) => (fixMap.has(i.fileName) ? { ...i, applied: true } : i)),
-        correctedFiles: analysisResult.correctedFiles.map((c) => ({ ...c, baseHash: undefined })),
+        issues: analysisResult.issues.map((i) => {
+          const target = findWorkspaceFileForFixPath(i.fileName);
+          return target && appliedFileIds.has(target.id) ? { ...i, applied: true } : i;
+        }),
+        correctedFiles: analysisResult.correctedFiles.map((c) =>
+          appliedPaths.has(c.path) ? { ...c, baseHash: undefined, applied: true } : c
+        ),
       };
       setAnalysisResult(updated);
-      saveToHistory(updated, nextFiles, fixMap.size);
-      showNotice('success', `Applied fixes to ${fixMap.size} file(s). Click Run Again to compare before/after.`);
+      saveToHistory(updated, nextFiles, appliedFileIds.size);
+      showNotice('success', `Applied fixes to ${appliedFileIds.size} file(s). Click Run Again to compare before/after.`);
       return;
     }
 
-    // Fallback: apply individual issue snippet fixes if no full correctedFiles were returned
+    // Fallback: apply individual line-anchored issue snippet fixes if no full correctedFiles were returned
     const snippetIssues = analysisResult.issues.filter((i) => i.problematicCode && i.correctedCode && !i.applied);
     if (snippetIssues.length === 0) {
       showNotice('info', 'Run Auto Fix first to generate code corrections.');
       return;
     }
-    pushUndoSnapshot(files);
     const appliedIds = new Set<string>();
+    const skippedAmbiguous: string[] = [];
     const nextFiles = files.map((f) => {
       let content = f.content;
       for (const issue of snippetIssues) {
         if (issue.fileName === f.path || issue.fileName === f.name) {
-          if (content.includes(issue.problematicCode)) {
-            content = content.replace(issue.problematicCode, issue.correctedCode);
+          const replaced = applySnippetFixAtLine(
+            content,
+            issue.problematicCode,
+            issue.correctedCode,
+            issue.lineNumber
+          );
+          if (replaced.ok) {
+            content = replaced.content;
             appliedIds.add(issue.id);
+          } else if (replaced.reason === 'ambiguous') {
+            skippedAmbiguous.push(issue.title);
           }
         }
       }
       return content !== f.content ? { ...f, content, sizeBytes: new Blob([content]).size } : f;
     });
     if (appliedIds.size === 0) {
-      showNotice('info', 'Could not auto-match snippet text. Open Auto Fix to generate full corrected files.');
+      showNotice(
+        'info',
+        skippedAmbiguous.length > 0
+          ? 'Skipped ambiguous repeated snippet(s). Run Auto Fix to generate a full safe corrected file.'
+          : 'Could not auto-match snippet text. Open Auto Fix to generate full corrected files.'
+      );
       return;
     }
+    pushUndoSnapshot(files);
     setFiles(nextFiles);
     const updated: AnalysisResult = {
       ...analysisResult,
@@ -752,7 +944,10 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
     };
     setAnalysisResult(updated);
     saveToHistory(updated, nextFiles, appliedIds.size);
-    showNotice('success', `Applied ${appliedIds.size} snippet fix(es). Click Run Again to re-check.`);
+    showNotice(
+      'success',
+      `Applied ${appliedIds.size} snippet fix(es)${skippedAmbiguous.length > 0 ? ` (${skippedAmbiguous.length} ambiguous skipped)` : ''}. Click Run Again to re-check.`
+    );
   };
 
   const handleApplySnippetFix = (issue: CodeIssue) => {
@@ -761,21 +956,35 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
       showNotice('error', `File ${issue.fileName} is not open in the workspace.`);
       return;
     }
-    if (!target.content.includes(issue.problematicCode)) {
-      showNotice('info', 'Exact snippet was modified. Open Auto Fix or Diff / Fix tab to review the full file fix.');
+    const replaced = applySnippetFixAtLine(
+      target.content,
+      issue.problematicCode,
+      issue.correctedCode,
+      issue.lineNumber
+    );
+    if (!replaced.ok) {
+      showNotice(
+        'info',
+        replaced.reason === 'ambiguous'
+          ? 'Multiple identical snippets exist in this file. Run Auto Fix or open Diff / Fix to apply safely.'
+          : 'Exact snippet was modified. Open Auto Fix or Diff / Fix tab to review the full file fix.'
+      );
       return;
     }
     pushUndoSnapshot(files);
-    const nextContent = target.content.replace(issue.problematicCode, issue.correctedCode);
     setFiles((prev) =>
-      prev.map((f) => (f.id === target.id ? { ...f, content: nextContent, sizeBytes: new Blob([nextContent]).size } : f))
+      prev.map((f) =>
+        f.id === target.id
+          ? { ...f, content: replaced.content, sizeBytes: new Blob([replaced.content]).size }
+          : f
+      )
     );
     setAnalysisResult((prev) =>
       prev ? { ...prev, issues: prev.issues.map((i) => (i.id === issue.id ? { ...i, applied: true } : i)) } : prev
     );
     setActiveFileId(target.id);
-    setHighlightedLine(issue.lineNumber);
-    showNotice('success', `Applied fix to ${target.name}.`);
+    setHighlightedLine(replaced.appliedLine ?? issue.lineNumber);
+    showNotice('success', `Applied fix to ${target.name}${replaced.appliedLine ? ` (line ${replaced.appliedLine})` : ''}.`);
   };
 
   const handleJumpToLine = (fileName: string, lineNumber: number | null) => {
@@ -846,20 +1055,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
       }
     }
     const text = sections.join('\n');
-
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = text;
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.left = '-9999px';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
-    }
+    await copyTextSafe(text);
 
     setCopiedResult(true);
     setTimeout(() => setCopiedResult(false), 1800);
@@ -897,7 +1093,6 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
           }}
           onToggleFullscreen={handleToggleFullscreen}
           onOpenSettings={() => setNavSection('settings')}
-          onLock={onLock}
         />
       )}
 
@@ -993,6 +1188,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
                   onRevertFile={handleRevertFile}
                   onUndo={handleUndo}
                   onRedo={handleRedo}
+                  onBeforeBulkEdit={() => pushUndoSnapshot(files)}
                   onUploadFiles={(list) => void handleUploadFiles(list)}
                   onUploadZip={(file) => void handleUploadZip(file)}
                   onLoadSample={handleLoadSample}
@@ -1152,30 +1348,49 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
                     </div>
                   )}
 
-                  {/* Safe Apply Fix Overwrite Conflict Banner */}
-                  {pendingOverwriteFiles && pendingOverwriteFiles.length > 0 && (
-                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#b45309] bg-[#1f1206] px-3 py-2 text-xs text-[#fcd34d]">
-                      <span>
-                        Modified since analysis: {pendingOverwriteFiles.join(', ')}. Overwrite your latest edits?
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleApplyAllFixes(true)}
-                          className="bg-[#dc2626] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#b91c1c]"
-                        >
-                          Overwrite Anyway
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPendingOverwriteFiles(null)}
-                          className="border border-[#5e1118] px-2 py-1 text-[11px] text-[#e5e7eb] hover:text-white"
-                        >
-                          Cancel
-                        </button>
+                  {/* Top Ask / Search Bar for Code Q&A */}
+                  <CodeAskBar
+                    files={files}
+                    errorLog={errorLog}
+                    analysisResult={analysisResult}
+                    modelOverride={settings.preferredModel || undefined}
+                  />
+
+                  {/* Safe Apply Fix Overwrite / Review Conflict Banner */}
+                  {pendingOverwriteFiles && pendingOverwriteFiles.length > 0 && (() => {
+                    const flaggedMeta = pendingOverwriteFiles.map((path) => {
+                      const cf = analysisResult?.correctedFiles.find((c) => c.path === path);
+                      const current = findWorkspaceFileForFixPath(path);
+                      const reasons: string[] = [];
+                      if (current && hasFileChangedSinceAnalysis(current.content, cf?.baseHash)) reasons.push('modified since analysis');
+                      if (cf?.syntaxStatus === 'failed') reasons.push('syntax check failed');
+                      if (cf?.validationWarnings?.some((w) => w.startsWith('SECURITY WARNING:') || w.startsWith('SAFETY WARNING:'))) {
+                        reasons.push('security warning');
+                      }
+                      return `${path}${reasons.length > 0 ? ` (${reasons.join(', ')})` : ''}`;
+                    });
+                    return (
+                      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#b45309] bg-[#1f1206] px-3 py-2 text-xs text-[#fcd34d]">
+                        <span>Review required before applying: {flaggedMeta.join('; ')}.</span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleApplyAllFixes(true)}
+                            className="bg-[#dc2626] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#b91c1c]"
+                          >
+                            Apply Anyway
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingOverwriteFiles(null)}
+                            className="border border-[#5e1118] px-2 py-1 text-[11px] text-[#e5e7eb] hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Scrollable Main Result Area */}
                   <div className="min-h-0 flex-1 overflow-y-auto bg-[#060609] p-3">
@@ -1186,7 +1401,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
                           {progressText || 'Analyzing code...'}
                         </p>
                         <p className="max-w-xs text-xs text-[#9ca3af]">
-                          Inspecting syntax, logic, security, dependencies, and preparing fixes without executing untrusted code.
+                          Running one-pass syntax, security, logic, dependency, AI, and isolated pure-logic sandbox verification checks.
                         </p>
                       </div>
                     ) : !analysisResult ? (
@@ -1211,6 +1426,8 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
                       <DiffViewer
                         files={files}
                         correctedFiles={analysisResult.correctedFiles}
+                        fixValidation={analysisResult.fixValidation}
+                        onOpenReport={() => setResultTab('report')}
                         onApplyCorrectedFile={handleApplyCorrectedFile}
                         onApplyAllFixes={handleApplyAllFixes}
                         onDownloadAllRepaired={() => void handleDownloadAllRepaired()}
@@ -1245,7 +1462,7 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
                           <button
                             type="button"
                             onClick={async () => {
-                              await navigator.clipboard.writeText(primarySuggestedFix.code);
+                              await copyTextSafe(primarySuggestedFix.code);
                               setCopiedSuggested(true);
                               setTimeout(() => setCopiedSuggested(false), 1500);
                             }}
@@ -1357,81 +1574,6 @@ function CodeAnalyzerDashboard({ onLock }: { onLock: () => void }) {
 }
 
 export default function App() {
-  const [authState, setAuthState] = useState<'checking' | 'locked' | 'authenticated'>('checking');
-  const [initialLockInfo, setInitialLockInfo] = useState({
-    locked: false,
-    retryAfterSeconds: 0,
-    configured: true,
-  });
-
-  const handleLock = useCallback(async () => {
-    try {
-      await authFetch('/api/auth/logout', {
-        method: 'POST',
-      });
-    } catch {
-      // Ignore network errors while clearing local session state.
-    }
-    clearMemorySessionToken();
-    setAuthState('locked');
-  }, []);
-
-  useEffect(() => {
-    onUnauthorizedResponse(() => {
-      clearMemorySessionToken();
-      setAuthState('locked');
-    });
-    return () => onUnauthorizedResponse(null);
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    fetch('/api/auth/session', {
-      method: 'GET',
-      credentials: 'same-origin',
-      cache: 'no-store',
-    })
-      .then((r) => r.json())
-      .then((data) => {
-        if (!active) return;
-        setInitialLockInfo({
-          locked: Boolean(data?.locked),
-          retryAfterSeconds: Number(data?.retryAfterSeconds) || 0,
-          configured: data?.configured !== false,
-        });
-        setAuthState(data?.authenticated === true ? 'authenticated' : 'locked');
-      })
-      .catch(() => {
-        if (!active) return;
-        setAuthState('locked');
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  if (authState === 'checking') {
-    return (
-      <div className="flex min-h-dvh w-full flex-col items-center justify-center bg-[#040406] text-[#f3f4f6]">
-        <Loader2 className="h-7 w-7 animate-spin text-[#ff2e3d]" aria-hidden="true" />
-        <p className="mt-3 font-display text-xs tracking-[0.22em] text-[#9ca3af] uppercase">
-          Verifying Session...
-        </p>
-      </div>
-    );
-  }
-
-  if (authState !== 'authenticated') {
-    return (
-      <OwnerLoginGate
-        initialLocked={initialLockInfo.locked}
-        initialRetrySeconds={initialLockInfo.retryAfterSeconds}
-        initialConfigured={initialLockInfo.configured}
-        onAuthenticated={() => setAuthState('authenticated')}
-      />
-    );
-  }
-
-  return <CodeAnalyzerDashboard onLock={() => void handleLock()} />;
+  return <CodeAnalyzerDashboard />;
 }
 

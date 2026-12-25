@@ -87,7 +87,8 @@ export function redactSecrets(input: string): RedactionReport {
 
   for (const pattern of SECRET_PATTERNS) {
     pattern.regex.lastIndex = 0;
-    output = output.replace(pattern.regex, (...args) => {
+    const passSource = output;
+    output = passSource.replace(pattern.regex, (...args) => {
       const fullMatch = args[0] as string;
       const offset = args[args.length - 2] as number;
       const replaced = pattern.replace(...(args.slice(0, -2) as string[]));
@@ -95,7 +96,7 @@ export function redactSecrets(input: string): RedactionReport {
         count += 1;
         findings.push({
           label: pattern.label,
-          line: getLineNumber(output, offset),
+          line: getLineNumber(passSource, offset),
         });
       }
       return replaced;

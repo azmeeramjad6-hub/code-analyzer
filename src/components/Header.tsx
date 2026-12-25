@@ -6,6 +6,8 @@ interface HeaderProps {
   aiConfigured: boolean;
   hasDeepSeekModel: boolean;
   isFullscreen: boolean;
+  accountName?: string | null;
+  accountRole?: 'owner' | 'family' | null;
   onResetLayout: () => void;
   onToggleFullscreen: () => void;
   onOpenSettings: () => void;
@@ -18,25 +20,18 @@ export function Header({
   aiConfigured,
   hasDeepSeekModel,
   isFullscreen,
+  accountName,
+  accountRole,
   onResetLayout,
   onToggleFullscreen,
-  onOpenSettings,
+  onOpenSettings: _onOpenSettings,
   onLock,
 }: HeaderProps) {
-  const providerDisplay =
-    provider === 'groq'
-      ? 'Powered by Groq'
-      : provider === 'deepseek'
-      ? 'DeepSeek Direct'
-      : 'OpenAI-Compatible';
-
-  const modelBadge = !model
-    ? 'Model Pending'
-    : /deepseek/i.test(model)
-    ? 'DeepSeek AI'
-    : hasDeepSeekModel
-    ? 'DeepSeek AI'
-    : model;
+  void provider;
+  void model;
+  void aiConfigured;
+  void hasDeepSeekModel;
+  void _onOpenSettings;
 
   return (
     <header className="relative shrink-0 overflow-hidden bg-[#050507]">
@@ -76,7 +71,19 @@ export function Header({
         {/* Right Model / Provider Indicator + Window Controls */}
         <div className="flex w-full shrink-0 items-center justify-between sm:w-auto sm:flex-col sm:items-end sm:justify-between sm:self-stretch sm:py-2.5">
           {/* Functional window controls + Lock button */}
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5">
+            {accountName && (
+              <span
+                className="hidden items-center gap-1 border border-[#3a1216] bg-[#100608] px-2 py-0.5 text-[10px] font-medium text-[#d1d5db] sm:inline-flex"
+                title={`Signed in as ${accountName} (${accountRole ?? 'user'})`}
+              >
+                <span className="max-w-[110px] truncate text-white">{accountName}</span>
+                <span className="text-[#6b7280]">·</span>
+                <span className={accountRole === 'owner' ? 'text-[#ff2e3d]' : 'text-[#9ca3af]'}>
+                  {accountRole === 'owner' ? 'Owner' : 'Family'}
+                </span>
+              </span>
+            )}
             {onLock && (
               <button
                 type="button"
@@ -120,36 +127,6 @@ export function Header({
             </div>
           </div>
 
-          {/* Model + Groq Status Badge */}
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            title={
-              aiConfigured
-                ? `Connected: ${providerDisplay} (${model ?? 'default'}). Click to open Settings.`
-                : 'API key missing or needs attention. Click to open Settings.'
-            }
-            className="cyber-btn-sm inline-flex max-w-full items-center gap-2 px-3.5 py-2 text-[11px] text-[#f3f4f6] sm:gap-2.5 sm:text-xs whitespace-nowrap"
-          >
-            <span
-              className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                aiConfigured
-                  ? 'bg-[#ef4444] shadow-[0_0_8px_rgba(239,68,68,0.9)]'
-                  : 'bg-[#6b7280]'
-              }`}
-              aria-hidden="true"
-            />
-            <span className="truncate font-mono text-[11px] font-semibold text-white">{modelBadge}</span>
-            <span aria-hidden="true" className="text-[#4b5563]">|</span>
-            <span className="hidden text-[#d1d5db] md:inline">{providerDisplay}</span>
-            <span
-              className={`text-[10px] font-semibold ${
-                aiConfigured ? 'text-[#22c55e]' : 'text-[#fca5a5]'
-              }`}
-            >
-              {aiConfigured ? 'Connected' : 'Offline'}
-            </span>
-          </button>
         </div>
       </div>
 

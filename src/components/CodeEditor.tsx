@@ -30,7 +30,7 @@ import { computeNextLineIndent, detectFoldRanges, formatCodeSimple } from '../sh
 import { SAMPLE_PROJECTS } from '../shared/samples';
 import type { AppSettings, ProjectFile } from '../shared/types';
 import { highlightCodeToNodes } from '../utils/highlight';
-import { downloadTextFile } from '../utils/exportUtils';
+import { copyTextSafe, downloadTextFile } from '../utils/exportUtils';
 
 interface CodeEditorProps {
   files: ProjectFile[];
@@ -53,6 +53,7 @@ interface CodeEditorProps {
   onRevertFile: () => void;
   onUndo: () => void;
   onRedo: () => void;
+  onBeforeBulkEdit?: () => void;
   onUploadFiles: (list: FileList) => void;
   onUploadZip: (file: File) => void;
   onLoadSample: (sampleId: string) => void;
@@ -81,6 +82,7 @@ export function CodeEditor({
   onRevertFile,
   onUndo,
   onRedo,
+  onBeforeBulkEdit,
   onUploadFiles,
   onUploadZip,
   onLoadSample,
@@ -183,16 +185,8 @@ export function CodeEditor({
         setShowSearch(true);
         return;
       }
-      if (k === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        onUndo();
-        return;
-      }
-      if ((k === 'z' && e.shiftKey) || k === 'y') {
-        e.preventDefault();
-        onRedo();
-        return;
-      }
+      // Let browser native undo/redo handle character typing inside the focused textarea.
+      // App-level Undo/Redo buttons restore full workspace snapshots (clear/apply/format/replace).
     }
 
     const target = e.currentTarget;
@@ -271,18 +265,20 @@ export function CodeEditor({
       setSearchMessage('No matches to replace');
       return;
     }
-    onChangeContent(activeFile.content.replace(regex, replaceQuery));
+    onBeforeBulkEdit?.();
+    onChangeContent(activeFile.content.replace(regex, () => replaceQuery));
     setSearchMessage(`Replaced ${count}`);
   };
 
   const handleFormat = () => {
     if (!activeFile) return;
+    onBeforeBulkEdit?.();
     onChangeContent(formatCodeSimple(activeFile.content, activeFile.language, settings.tabSize));
   };
 
   const handleCopy = async () => {
     if (!activeFile) return;
-    await navigator.clipboard.writeText(activeFile.content);
+    await copyTextSafe(activeFile.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -683,8 +679,8 @@ export function CodeEditor({
                   {canFold ? (
                     <button
                       type="button"
-                      tabIndex={-1}
                       onClick={() => toggleFold(ln)}
+                      aria-label={isFolded ? `Expand block at line ${ln}` : `Fold block at line ${ln}`}
                       className="pointer-events-auto text-[#6b7280] hover:text-[#ff2e3d]"
                       title={isFolded ? 'Expand block' : 'Fold block'}
                     >
@@ -706,7 +702,18 @@ export function CodeEditor({
           {/* Code Highlight Layer + Editable Textarea */}
           <div className="relative flex-1 overflow-hidden">
             {isFoldedActive ? (
-              <div className="h-full overflow-auto py-3.5 pl-4 pr-4">
+              <div className="flex h-full flex-col overflow-hidden">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#5e1118] bg-[#140709] px-3 py-1 font-sans text-[11px] text-[#fca5a5]">
+                  <span>Read-only folded view ({hiddenLineSet.size} line(s) hidden)</span>
+                  <button
+                    type="button"
+                    onClick={() => setFoldedStarts(new Set())}
+                    className="border border-[#5e1118] bg-[#0a0608] px-2 py-0.5 text-[10px] font-medium text-white hover:border-[#ff2e3d]"
+                  >
+                    Unfold all to edit
+                  </button>
+                </div>
+                <div className="flex-1 overflow-auto py-3.5 pl-4 pr-4">
                 {rawLines.map((lineText, idx) => {
                   const ln = idx + 1;
                   if (hiddenLineSet.has(ln)) return null;
@@ -736,6 +743,7 @@ export function CodeEditor({
                     </div>
                   );
                 })}
+                </div>
               </div>
             ) : (
               <>
@@ -769,7 +777,8 @@ export function CodeEditor({
                   autoComplete="off"
                   autoCorrect="off"
                   aria-label={`Code editor for ${activeFile.path}`}
-                  className={`code-input absolute inset-0 h-full w-full resize-none overflow-auto bg-transparent p-3.5 pl-4 font-mono text-transparent caret-[#ff2e3d] selection:bg-[#dc2626]/35 focus:outline-none ${
+                  placeholder="Paste or type your code here..."
+                  className={`code-input absolute inset-0 h-full w-full resize-none overflow-auto bg-transparent p-3.5 pl-4 font-mono text-transparent caret-[#ff2e3d] placeholder:text-[#4b5563] selection:bg-[#dc2626]/35 focus:outline-none ${
                     settings.wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
                   }`}
                   style={{ fontSize: `${settings.editorFontSize}px`, lineHeight: `${lineHeightPx}px` }}

@@ -2,8 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { authRouter, requireOwnerAuth } from './server/auth';
-import { apiRouter } from './server/routes';
+import { apiRouter } from './server/routes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,8 +20,7 @@ async function startServer() {
 
   app.use(express.json({ limit: '32mb' }));
 
-  app.use('/api/auth', authRouter);
-  app.use('/api', requireOwnerAuth, apiRouter);
+  app.use('/api', apiRouter);
 
   const isProd = process.env.NODE_ENV === 'production';
   const port = Number(process.env.PORT) || 3000;

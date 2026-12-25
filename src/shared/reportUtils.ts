@@ -1,5 +1,5 @@
-import type { AnalysisResult, CodeIssue, ReportMetrics } from './types';
-import { normalizeConfidence, normalizeSeverity } from './types';
+import type { AnalysisResult, CodeIssue, ReportMetrics } from './types.ts';
+import { normalizeConfidence, normalizeSeverity } from './types.ts';
 
 export function computeHealthScore(issues: CodeIssue[]): number {
   let score = 100;
@@ -145,6 +145,80 @@ export function formatReportMarkdown(result: AnalysisResult): string {
     }
     lines.push('');
   });
+
+  if (result.fixValidation) {
+    const fv = result.fixValidation;
+    lines.push(`## Fix Validation Report`);
+    lines.push('');
+    lines.push(`- **Final Fix Confidence:** ${fv.finalFixConfidence}`);
+    lines.push(`- **Confidence Reason:** ${fv.confidenceReason}`);
+    lines.push(`- **Re-Analysis Engine:** ${fv.reanalysisEngine === 'ai+static' ? 'AI + Static Re-Analysis' : 'Static Re-Analysis Only'} (${fv.reanalysisAttempts} attempt(s), ${fv.repairRetriesUsed} repair retry/retries)`);
+    lines.push(`- **Original Issues Detected:** ${fv.originalIssuesDetected.length}`);
+    lines.push(`- **Issues Successfully Resolved:** ${fv.issuesResolved.length}`);
+    for (const item of fv.issuesResolved) {
+      lines.push(`  - ${item.fileName}${item.lineNumber ? `:${item.lineNumber}` : ''} — ${item.title}`);
+    }
+    lines.push(`- **Issues Still Remaining:** ${fv.issuesRemaining.length}`);
+    for (const item of fv.issuesRemaining) {
+      lines.push(`  - ${item.fileName}${item.lineNumber ? `:${item.lineNumber}` : ''} — ${item.title}`);
+    }
+    lines.push(`- **New Issues Introduced:** ${fv.newIssuesIntroduced.length}`);
+    for (const item of fv.newIssuesIntroduced) {
+      lines.push(`  - ${item.fileName}${item.lineNumber ? `:${item.lineNumber}` : ''} — ${item.title}`);
+    }
+    lines.push(`- **Code Integrity Status:** ${fv.codeIntegrityStatus.status.toUpperCase()} — ${fv.codeIntegrityStatus.summary}`);
+    lines.push(`- **Security Validation Status:** ${fv.securityValidationStatus.status.toUpperCase()} — ${fv.securityValidationStatus.summary}`);
+    for (const w of fv.securityValidationStatus.warnings) {
+      lines.push(`  - Warning: ${w}`);
+    }
+    lines.push(`- **Original Behavior Preservation:** ${fv.originalBehaviorPreservation.status.toUpperCase()} — ${fv.originalBehaviorPreservation.summary}`);
+    if (fv.originalBehaviorPreservation.missingFunctions.length > 0) {
+      lines.push(`  - Missing symbols: ${fv.originalBehaviorPreservation.missingFunctions.join(', ')}`);
+    }
+    for (const sc of fv.originalBehaviorPreservation.signatureChanges) {
+      lines.push(`  - Signature change (${sc.filePath}): ${sc.original} -> ${sc.corrected}`);
+    }
+    lines.push(`- **Static Analysis Results:** ${fv.staticAnalysisResults.syntaxPassedCount} syntax passed, ${fv.staticAnalysisResults.syntaxFailedCount} failed, ${fv.staticAnalysisResults.syntaxUnsupportedCount} unsupported (static findings: ${fv.staticAnalysisResults.originalStaticCount} -> ${fv.staticAnalysisResults.correctedStaticCount})`);
+    lines.push(`- **Runtime Tests Performed:** ${fv.runtimeTestsPerformed.summary}`);
+    if (fv.runtimeTestsPerformed.tests.length > 0) {
+      for (const rt of fv.runtimeTestsPerformed.tests) {
+        lines.push(`  - [${rt.status.toUpperCase()}] ${rt.name}: ${rt.details}`);
+      }
+    }
+    lines.push('');
+  }
+
+  if (result.unifiedAudit) {
+    const ua = result.unifiedAudit;
+    lines.push(`## One-Pass Audit Coverage & Readiness`);
+    lines.push('');
+    lines.push(`- **Security Assessment:** ${ua.overallSecurityAssessment}`);
+    lines.push(`- **Production Readiness:** ${ua.productionReadiness.toUpperCase()} — ${ua.productionReadinessReason}`);
+    lines.push(`- **Files Inspected:** ${ua.filesInspectedCount}`);
+    lines.push(`- **Files Skipped:** ${ua.filesSkipped.length}${ua.filesSkipped.length > 0 ? ` (${ua.filesSkipped.map((f) => `${f.path}: ${f.reason}`).join('; ')})` : ''}`);
+    lines.push(`- **Duplicates Removed:** ${ua.duplicatesRemoved}`);
+    lines.push(`- **False-Positive Assessment:** ${ua.falsePositiveAssessment}`);
+    lines.push(`- **Fix Readiness:** ${ua.fixReadinessNote}`);
+    lines.push(`- **Categories Completed (${ua.categoriesCompleted.length}):** ${ua.categoriesCompleted.join(', ')}`);
+    if (ua.categoriesUnavailable.length > 0) {
+      lines.push(`- **Categories Unavailable / Limited (${ua.categoriesUnavailable.length}):** ${ua.categoriesUnavailable.join(', ')}`);
+    }
+    lines.push('');
+  }
+
+  if (result.projectGraph) {
+    if (result.projectGraph.unresolvedImports.length > 0 || result.projectGraph.circularDependencies.length > 0) {
+      lines.push(`## Project Dependencies & Graph`);
+      lines.push('');
+      for (const u of result.projectGraph.unresolvedImports) {
+        lines.push(`- Unresolved import: \`${u.fromFile}:${u.line}\` -> \`${u.specifier}\``);
+      }
+      for (const cyc of result.projectGraph.circularDependencies) {
+        lines.push(`- Circular dependency: \`${cyc.join(' -> ')}\``);
+      }
+      lines.push('');
+    }
+  }
 
   if (result.comparison) {
     lines.push(`## Before & After Comparison`);

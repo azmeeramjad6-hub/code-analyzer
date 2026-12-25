@@ -1,5 +1,5 @@
-import { redactSecrets } from './redactor';
-import type { CodeIssue, ProjectFile } from './types';
+import { redactSecrets } from './redactor.ts';
+import type { CodeIssue, ProjectFile } from './types.ts';
 
 interface StaticRule {
   id: string;
@@ -25,7 +25,7 @@ const STATIC_RULES: StaticRule[] = [
     severity: 'critical',
     confidence: 'confirmed',
     skipCommentLine: true,
-    regex: /\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^\n;]*(?:\$\{|f["']|\+\s*[a-zA-Z_]\w*|'\s*\+\s*|\.\s*format\()/i,
+    regex: /\b(?:SELECT\s+(?:\*|[a-zA-Z_][\w.,\s*]*)\s+FROM|INSERT\s+INTO\s+\w+|UPDATE\s+\w+\s+SET|DELETE\s+FROM\s+\w+)\b[^\n;]*(?:\$\{|f["']|\+\s*[a-zA-Z_]\w*|'\s*\+\s*|\.\s*format\()/i,
     rootCause: 'Dynamic variable interpolation or concatenation inside a SQL statement string.',
     explanation:
       'Building SQL queries by interpolating user-supplied values lets an attacker alter query logic to read, modify, or delete unintended rows.',
@@ -297,14 +297,29 @@ function isCommentLine(line: string, language: string): boolean {
   if (!trimmed) return true;
   if (['python', 'bash', 'yaml'].includes(language) && trimmed.startsWith('#')) return true;
   if (language === 'sql' && trimmed.startsWith('--')) return true;
-  if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) return true;
+  if (['python', 'bash', 'yaml', 'sql'].includes(language)) return false;
+  if (trimmed.startsWith('//') || trimmed.startsWith('/*') || /^\*(?:\s|$|\/)/.test(trimmed)) return true;
   return false;
 }
 
+function stripInlineStringLiterals(line: string): string {
+  return line
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/'(?:\\.|[^'\\])*'/g, "''")
+    .replace(/`(?:\\.|[^`\\])*`/g, '``');
+}
+
 function hasNearbyEmptyGuard(lines: string[], idx: number): boolean {
-  const start = Math.max(0, idx - 4);
+  const minBound = Math.max(0, idx - 20);
+  let start = idx;
+  for (let i = idx - 1; i >= minBound; i -= 1) {
+    start = i;
+    if (/^\s*(?:async\s+)?def\s+|^\s*(?:export\s+)?(?:async\s+)?function\b/.test(lines[i])) {
+      break;
+    }
+  }
   const windowText = lines.slice(start, idx + 1).join('\n');
-  return /\b(?:if\s+not\b|len\s*\([^)]+\)\s*(?:==|!=|>|<|>=|<=)\s*0|\.length\s*(?:===|!==|>|<|>=|<=)\s*0|or\s+1\b|try\s*:|ZeroDivisionError)/i.test(
+  return /\b(?:if\s+not\s+[A-Za-z_]\w*|len\s*\([^)]+\)\s*(?:==|!=|>|>=)\s*\d+|len\s*\([^)]+\)\s*(?:<|<=)\s*[1-9]\d*|\.length\s*(?:===|!==|>|>=)\s*\d+|\.length\s*(?:<|<=)\s*[1-9]\d*|\bor\s+1\b|try\s*:|ZeroDivisionError|if\s+[A-Za-z_]\w*\s+else)\b/i.test(
     windowText
   );
 }
@@ -499,6 +514,269 @@ function runFileLevelSafetyChecks(file: ProjectFile, startCounter: number): Code
     }
   }
 
+  // Helper: slice approximate function body from a def/function line until next sibling definition
+  const extractFunctionSlice = (startLineIdx: number, lang: string): string => {
+    const startLine = lines[startLineIdx] ?? '';
+    const baseIndent = startLine.match(/^(\s*)/)?.[1].length ?? 0;
+    const collected: string[] = [startLine];
+    for (let i = startLineIdx + 1; i < lines.length && i < startLineIdx + 120; i += 1) {
+      const l = lines[i];
+      const trimmed = l.trim();
+      if (lang === 'python') {
+        const indent = l.match(/^(\s*)/)?.[1].length ?? 0;
+        if (trimmed && indent <= baseIndent && /^(?:def|async\s+def|class)\s+/.test(trimmed)) break;
+      } else {
+        if (trimmed && /^\s*(?:export\s+)?(?:async\s+)?function\s+/.test(l)) break;
+      }
+      collected.push(l);
+    }
+    return collected.join('\n');
+  };
+
+  const findAllLines = (re: RegExp): number[] => {
+    const hits: number[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (isCommentLine(lines[i], file.language)) continue;
+      if (re.test(lines[i])) hits.push(i);
+    }
+    return hits;
+  };
+
+  // 6. Duplicate username registration / overwriting existing account (per-function)
+  const registerLines = findAllLines(
+    /\b(?:def|function|async\s+function)\s+(?:register(?:_user)?|signup|sign_up|create_user|add_user|create_account)\s*\(/i
+  );
+  for (const regIdx of registerLines) {
+    const fnBody = extractFunctionSlice(regIdx, file.language);
+    const fnLineOffset = fnBody.split('\n').findIndex((l) =>
+      /\b(?:users|accounts|user_db|members|registry)\s*\[\s*(?:username|user|email|account_id)\s*\]\s*=/.test(l)
+    );
+    const hasDuplicateCheck =
+      /\b(?:in\s+(?:users|accounts|user_db|members|registry)|\.get\s*\(|\.has\s*\(|\bhasOwn\b|in\s+self\.|UNIQUE\b|IntegrityError|already\s+exists|duplicate)/i.test(
+        fnBody
+      );
+    if (fnLineOffset !== -1 && !hasDuplicateCheck) {
+      const lineNo = regIdx + fnLineOffset + 1;
+      c += 1;
+      out.push({
+        id: `static-duplicate-user-overwrite-${c}`,
+        title: 'Duplicate username registration can overwrite existing account',
+        category: 'security',
+        severity: 'critical',
+        confidence: 'confirmed',
+        source: 'static-rule',
+        fileName: file.path,
+        lineNumber: lineNo,
+        endLineNumber: lineNo,
+        problematicCode: (lines[lineNo - 1] ?? '').trim(),
+        rootCause: 'Registration assigns directly into user map/dictionary without checking if the username already exists.',
+        explanation:
+          'Anyone registering with an existing username silently overwrites the existing account’s password hash, balance, or permissions — enabling full account takeover.',
+        recommendedSolution:
+          'Check whether the normalized username already exists before writing (and enforce a UNIQUE constraint at the database layer), rejecting duplicates with a clear error.',
+        correctedCode: '',
+      });
+    }
+
+    const sqlReplaceOffset = fnBody.split('\n').findIndex((l) =>
+      /\bINSERT\s+OR\s+REPLACE\s+INTO\s+(?:users|accounts)\b/i.test(l)
+    );
+    if (sqlReplaceOffset !== -1) {
+      const lineNo = regIdx + sqlReplaceOffset + 1;
+      c += 1;
+      out.push({
+        id: `static-sql-overwrite-user-${c}`,
+        title: 'INSERT OR REPLACE INTO users can overwrite existing accounts',
+        category: 'security',
+        severity: 'critical',
+        confidence: 'confirmed',
+        source: 'static-rule',
+        fileName: file.path,
+        lineNumber: lineNo,
+        endLineNumber: lineNo,
+        problematicCode: (lines[lineNo - 1] ?? '').trim(),
+        rootCause: 'INSERT OR REPLACE deletes and replaces conflicting user rows on UNIQUE collision.',
+        explanation: 'Registering an existing username or email would overwrite the victim account.',
+        recommendedSolution: 'Use standard INSERT INTO with a UNIQUE constraint and handle IntegrityError / conflict errors explicitly.',
+        correctedCode: '',
+      });
+    }
+  }
+
+  // 7. Argon2 verify() missing safe exception handling (VerifyMismatchError / VerificationError / InvalidHash)
+  const argonVerifyLines = findAllLines(/\b(?:ph|hasher|password_hasher|argon2)\s*\.\s*verify\s*\(|argon2Verify\s*\(/);
+  for (const avIdx of argonVerifyLines) {
+    const start = Math.max(0, avIdx - 8);
+    const end = Math.min(lines.length, avIdx + 12);
+    const windowText = lines.slice(start, end).join('\n');
+    const handlesVerifyException =
+      /\b(?:VerifyMismatchError|VerificationError|InvalidHash(?:Error)?|Argon2Error|except\s+Exception|catch\s*\()/i.test(
+        windowText
+      );
+    if (!handlesVerifyException) {
+      c += 1;
+      out.push({
+        id: `static-argon2-exception-${c}`,
+        title: 'Argon2 verification lacks safe exception handling',
+        category: 'runtime',
+        severity: 'high',
+        confidence: 'confirmed',
+        source: 'static-rule',
+        fileName: file.path,
+        lineNumber: avIdx + 1,
+        endLineNumber: avIdx + 1,
+        problematicCode: (lines[avIdx] ?? '').trim(),
+        rootCause: 'argon2 PasswordHasher.verify() raises VerifyMismatchError, VerificationError, or InvalidHash on wrong passwords or malformed hashes.',
+        explanation:
+          'Without catching verification exceptions explicitly, wrong-password login attempts crash with unhandled exceptions or leak internal hash details.',
+        recommendedSolution:
+          'Wrap verify() in try/except catching VerifyMismatchError, VerificationError, and InvalidHashError, returning False or a generic authentication failure without exposing hash details.',
+        correctedCode: '',
+      });
+    }
+  }
+
+  // 8. Sensitive credential/hash exposure in print, log, or return payload (report all matching lines)
+  const exposureHits = findAllLines(
+    /(?:return\s+\{[^}\n]*["']?(?:password|password_hash|hashed_password|passwordHash|api_key|apiKey|secret_key|secretKey)["']?\s*:|res\.(?:json|send)\s*\([^)\n]*(?:password|password_hash|passwordHash|hashed_password|api_key|secret_key)|(?:print|console\.log|logger\.\w+)\s*\([^)\n]*(?:password_hash|hashed_password|passwordHash|raw_password|api_key|secret_key)\b)/i
+  );
+  for (const expIdx of exposureHits) {
+    c += 1;
+    out.push({
+      id: `static-sensitive-exposure-${c}`,
+      title: 'Potential exposure of password, hash, or secret in output/logs',
+      category: 'security',
+      severity: 'high',
+      confidence: 'possible',
+      source: 'static-rule',
+      fileName: file.path,
+      lineNumber: expIdx + 1,
+      endLineNumber: expIdx + 1,
+      problematicCode: redactSecrets((lines[expIdx] ?? '').trim()).redactedText,
+      rootCause: 'Sensitive fields such as password, password_hash, or api_key appear in a return dictionary, HTTP response, or log/print statement.',
+      explanation: 'Returning or logging credentials or password hashes violates least-exposure principles and risks credential leakage.',
+      recommendedSolution: 'Strip password/hash/secret fields from returned objects, HTTP responses, and logs; return only safe public user identifiers.',
+      correctedCode: '',
+    });
+  }
+
+  // 9. Temporary in-memory storage vs persistence misidentification
+  const inMemoryStoreLine = findLine(
+    /^(?:[ \t]*(?:const|let|var)\s+)?(?:users|accounts|user_db|balances|orders|ledger|sessions_db)\s*=\s*(?:\{\}|new\s+Map\s*\(\)|\[\])/
+  );
+  if (inMemoryStoreLine !== null) {
+    const claimsPersistent =
+      /(?:#|\/\/|"""|''').*\b(?:permanent(?:ly)?|persistent(?:ly)?|saved\s+to\s+disk|durable\s+storage|database\s+backed)\b/i.test(
+        content
+      );
+    if (claimsPersistent) {
+      c += 1;
+      out.push({
+        id: `static-temp-storage-claim-${c}`,
+        title: 'In-memory dictionary/map misidentified as persistent storage',
+        category: 'architecture',
+        severity: 'high',
+        confidence: 'confirmed',
+        source: 'static-rule',
+        fileName: file.path,
+        lineNumber: inMemoryStoreLine,
+        endLineNumber: inMemoryStoreLine,
+        problematicCode: (lines[inMemoryStoreLine - 1] ?? '').trim(),
+        rootCause: 'Data is stored in a process-local in-memory dictionary/object/Map, which is volatile and lost on restart.',
+        explanation:
+          'Comments or documentation describe this store as permanent/persistent, but an in-memory dictionary is temporary storage only.',
+        recommendedSolution:
+          'Document clearly that this store is temporary/in-memory, or migrate persistence to a real database (SQLite/PostgreSQL) with atomic transactions.',
+        correctedCode: '',
+      });
+    }
+  }
+
+  // 10. Financial validation (per-function: negative/zero/non-numeric amounts, bool trap, insufficient funds)
+  const financeLines = findAllLines(
+    /\b(?:def|function|async\s+function)\s+(?:deposit|withdraw|transfer|pay|charge|refund|debit|credit|process_payment|update_balance|send_money)\s*\([^)]*(?:amount|amt|value|funds|balance)/i
+  );
+  for (const finIdx of financeLines) {
+    const fnHeader = lines[finIdx] ?? '';
+    const fnBody = extractFunctionSlice(finIdx, file.language);
+
+    const hasAmountGuard =
+      /\bamount\s*<=?\s*0|\bamount\s*<\s*0|amt\s*<=?\s*0|\bnot\s+isinstance\s*\(\s*amount|\bNumber\.isFinite\s*\(\s*amount|\bmath\.isfinite/i.test(
+        fnBody
+      );
+    if (!hasAmountGuard) {
+      c += 1;
+      out.push({
+        id: `static-finance-negative-amount-${c}`,
+        title: 'Missing validation for negative, zero, or non-numeric transaction amount',
+        category: 'logic',
+        severity: 'critical',
+        confidence: 'confirmed',
+        source: 'static-rule',
+        fileName: file.path,
+        lineNumber: finIdx + 1,
+        endLineNumber: finIdx + 1,
+        problematicCode: fnHeader.trim(),
+        rootCause: 'Financial function accepts amount without checking for <= 0, NaN/Infinity, boolean, or non-numeric types.',
+        explanation:
+          'Passing a negative amount into withdraw() or transfer() can invert the operation and credit an attacker’s balance instead of debiting it.',
+        recommendedSolution:
+          'Validate that amount is a real finite numeric value (excluding booleans in Python) strictly greater than 0 before mutating balances.',
+        correctedCode: '',
+      });
+    } else if (
+      file.language === 'python' &&
+      /isinstance\s*\(\s*amount\s*,\s*\(\s*int\s*,\s*float/.test(fnBody) &&
+      !/isinstance\s*\(\s*amount\s*,\s*bool\s*\)/.test(fnBody)
+    ) {
+      c += 1;
+      out.push({
+        id: `static-finance-bool-trap-${c}`,
+        title: 'Boolean values accepted as numeric amount in Python',
+        category: 'type',
+        severity: 'medium',
+        confidence: 'confirmed',
+        source: 'static-rule',
+        fileName: file.path,
+        lineNumber: finIdx + 1,
+        endLineNumber: finIdx + 1,
+        problematicCode: fnHeader.trim(),
+        rootCause: 'In Python, bool is a subclass of int, so isinstance(True, (int, float)) evaluates to True.',
+        explanation: 'Passing True or False as a transaction amount passes isinstance(amount, (int, float)) and is treated as 1 or 0.',
+        recommendedSolution: 'Explicitly reject booleans: if isinstance(amount, bool) or not isinstance(amount, (int, float, Decimal)): raise ValueError(...).',
+        correctedCode: '',
+      });
+    }
+
+    const isDebitOperation =
+      /\b(?:def|function|async\s+function)\s+(?:withdraw|transfer|pay|charge|debit|send_money|process_payment)\s*\(/i.test(
+        fnHeader
+      );
+    const hasInsufficientFundsCheck =
+      /(?:amount\s*>\s*(?:balance|funds|available)|(?:balance|funds|available)\s*<\s*amount|(?:balance|funds)\s*-\s*amount\s*<\s*0|insufficient\s+funds)/i.test(
+        fnBody
+      );
+    if (isDebitOperation && !hasInsufficientFundsCheck) {
+      c += 1;
+      out.push({
+        id: `static-finance-insufficient-funds-${c}`,
+        title: 'Missing insufficient-funds check before balance deduction',
+        category: 'logic',
+        severity: 'critical',
+        confidence: 'confirmed',
+        source: 'static-rule',
+        fileName: file.path,
+        lineNumber: finIdx + 1,
+        endLineNumber: finIdx + 1,
+        problematicCode: fnHeader.trim(),
+        rootCause: 'Debit/withdrawal/transfer logic does not verify available balance before subtracting the transaction amount.',
+        explanation: 'Users can overdraw accounts into negative balances or execute unauthorized transfers beyond available funds.',
+        recommendedSolution: 'Verify amount <= balance before deducting and reject transactions with insufficient funds.',
+        correctedCode: '',
+      });
+    }
+  }
+
   return out;
 }
 
@@ -516,7 +794,8 @@ export function runLocalStaticRules(files: ProjectFile[]): CodeIssue[] {
         if (rule.skipCommentLine && isCommentLine(rawLine, file.language)) continue;
 
         rule.regex.lastIndex = 0;
-        if (!rule.regex.test(rawLine)) continue;
+        const targetLine = rule.id === 'js-loose-equality' ? stripInlineStringLiterals(rawLine) : rawLine;
+        if (!rule.regex.test(targetLine)) continue;
 
         // Avoid flagging explicit placeholders for hardcoded credentials rule
         if (rule.id === 'hardcoded-credential-marker') {

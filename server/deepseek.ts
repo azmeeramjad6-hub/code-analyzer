@@ -41,7 +41,7 @@ export type DeepSeekKeyStatus =
 const DEFAULT_DEEPSEEK_BASE_URL = 'https://api.deepseek.com';
 const DEFAULT_GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 const DEFAULT_DEEPSEEK_MODEL = 'deepseek-chat';
-const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
 
 // Prioritize DeepSeek when actually available on Groq, then strongest coding models.
 const GROQ_PREFERRED_MODELS = [
@@ -128,7 +128,8 @@ export function getDeepSeekModelName(rawKey?: string): string {
   const picked = rawKey ? { value: normalizeApiKey(rawKey), source: 'DEEPSEEK_API_KEY' as const } : getRawEnvKey();
   const target = detectProviderAndBaseUrl(picked.value, undefined, picked.source);
   if (target.provider === 'groq') {
-    if (cachedModelList && Date.now() < cachedModelList.expiresAt) {
+    const tag = quickKeyTag(picked.value);
+    if (cachedModelList && cachedModelList.keyHash === tag && Date.now() < cachedModelList.expiresAt) {
       return cachedModelList.selectedDefault;
     }
     return DEFAULT_GROQ_MODEL;
@@ -152,10 +153,11 @@ export function inspectDeepSeekKey(rawKey?: string, explicitBaseUrl?: string): {
   const target = detectProviderAndBaseUrl(key, explicitBaseUrl, picked.source);
   const url = target.baseUrl.toLowerCase();
   const configuredModel = process.env.DEEPSEEK_MODEL?.trim();
+  const tag = key ? quickKeyTag(key) : '';
   const model =
     configuredModel ||
     (target.provider === 'groq'
-      ? cachedModelList && Date.now() < cachedModelList.expiresAt
+      ? cachedModelList && cachedModelList.keyHash === tag && Date.now() < cachedModelList.expiresAt
         ? cachedModelList.selectedDefault
         : DEFAULT_GROQ_MODEL
       : DEFAULT_DEEPSEEK_MODEL);
@@ -352,7 +354,7 @@ export async function listAvailableModels(): Promise<{
   };
 }
 
-export function mapDeepSeekError(err: unknown): { status: number; message: string } {
+export function mapDeepSeekError(err: unknown, requestedModel?: string): { status: number; message: string } {
   if (err instanceof DeepSeekConfigError) {
     return { status: err.statusCode, message: err.message };
   }
@@ -380,7 +382,7 @@ export function mapDeepSeekError(err: unknown): { status: number; message: strin
     if (err.statusCode === 404) {
       return {
         status: 404,
-        message: `Selected model "${getDeepSeekModelName()}" is unavailable on this provider. Choose another model in Settings.`,
+        message: `Selected model "${requestedModel || getDeepSeekModelName()}" is unavailable on this provider. Choose another model in Settings.`,
       };
     }
     return {
@@ -408,6 +410,38 @@ export function stripReasoningTags(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 }
 
+function extractBalancedJsonObject(text: string): string | null {
+  const start = text.indexOf('{');
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
 export function extractJsonObject(raw: string): Record<string, unknown> {
   const trimmed = stripReasoningTags(raw).trim();
   if (!trimmed) {
@@ -416,9 +450,24 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
 
   const candidates: string[] = [trimmed];
 
+  // Extract outermost ```json ... ``` fence without stopping on inner backticks inside code strings
+  const firstFence = trimmed.search(/```(?:json)?\s*/i);
+  if (firstFence !== -1) {
+    const afterOpen = trimmed.slice(firstFence).replace(/^```(?:json)?\s*/i, '');
+    const lastFence = afterOpen.lastIndexOf('```');
+    if (lastFence > 0) {
+      candidates.push(afterOpen.slice(0, lastFence).trim());
+    }
+  }
+
   const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fencedMatch?.[1]) {
     candidates.push(fencedMatch[1].trim());
+  }
+
+  const balanced = extractBalancedJsonObject(trimmed);
+  if (balanced) {
+    candidates.push(balanced);
   }
 
   const firstBrace = trimmed.indexOf('{');
@@ -511,10 +560,13 @@ export async function callDeepSeekChat(params: DeepSeekChatParams): Promise<Deep
     body.temperature = 0.6;
   }
 
-  const maxAttempts = 2;
+  const maxNetworkAttempts = 2;
+  let networkAttempts = 0;
+  let droppedResponseFormat = false;
+  let usedModelFallback = false;
   let lastError: unknown;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+  while (networkAttempts < maxNetworkAttempts) {
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -536,20 +588,42 @@ export async function callDeepSeekChat(params: DeepSeekChatParams): Promise<Deep
 
       if (!response.ok) {
         const providerMsg = payload?.error?.message || response.statusText || 'Request rejected';
-        const safeMsg = providerMsg.replace(config.apiKey, '[REDACTED]');
+        const safeMsg = config.apiKey ? providerMsg.replaceAll(config.apiKey, '[REDACTED]') : providerMsg;
 
-        if (response.status === 400 && body.response_format && /json|response_format/i.test(safeMsg)) {
+        if (response.status === 400 && body.response_format && !droppedResponseFormat && /json|response_format/i.test(safeMsg)) {
           delete body.response_format;
+          droppedResponseFormat = true;
           continue;
+        }
+
+        // Auto-fallback to live available Groq model if a saved/default model was decommissioned or unavailable.
+        const isModelUnavailable =
+          (response.status === 404 || response.status === 400) &&
+          /model|decommissioned|not found|does not exist|unsupported/i.test(safeMsg);
+        if (isModelUnavailable && config.provider === 'groq' && !usedModelFallback) {
+          usedModelFallback = true;
+          cachedModelList = null;
+          const liveModels = await listAvailableModels();
+          const fallbackModel = liveModels.models.find((m) => m !== activeModel) ?? liveModels.activeDefault;
+          if (fallbackModel && fallbackModel !== activeModel) {
+            activeModel = fallbackModel;
+            body.model = fallbackModel;
+            if (/reasoner|deepseek-r1/i.test(fallbackModel)) {
+              delete body.response_format;
+              body.temperature = 0.6;
+            }
+            continue;
+          }
         }
 
         const httpErr = new DeepSeekHttpError(response.status, safeMsg);
         const retryable = [500, 502, 503, 504].includes(response.status);
-        if (!retryable || attempt === maxAttempts - 1) {
+        networkAttempts += 1;
+        if (!retryable || networkAttempts >= maxNetworkAttempts) {
           throw httpErr;
         }
         lastError = httpErr;
-        await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+        await new Promise((resolve) => setTimeout(resolve, 600 * networkAttempts));
         continue;
       }
 
@@ -570,10 +644,10 @@ export async function callDeepSeekChat(params: DeepSeekChatParams): Promise<Deep
         msg.includes('abort') ||
         msg.includes('fetch failed') ||
         msg.includes('econnreset');
-      if (!retryable || attempt === maxAttempts - 1) {
+      if (!retryable || ++networkAttempts >= maxNetworkAttempts) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+      await new Promise((resolve) => setTimeout(resolve, 600 * networkAttempts));
     }
   }
 
@@ -606,7 +680,8 @@ const ANALYSIS_JSON_TEMPLATE = `{
     {
       "path": "string — exact path from provided files",
       "content": "string — FULL corrected file content preserving unrelated code, never truncated",
-      "summary": "string"
+      "summary": "string — concise explanation of the repairs made",
+      "changesExplained": ["string — specific modification and why it preserves original behavior while fixing defects"]
     }
   ],
   "securityHighlights": ["string"],
@@ -625,27 +700,32 @@ const ANALYSIS_JSON_TEMPLATE = `{
 export function buildModeSystemPrompt(mode: AnalysisMode): string {
   const modeDirectives: Record<AnalysisMode, string> = {
     analyze:
-      'Perform a deep multi-level engineering analysis covering: syntax, runtime, logical errors, business-logic & formula mistakes (e.g., discount/tax/interest/unit errors), division by zero, missing return statements, incorrect conditions/loops, undefined variables, type mismatches, missing exception handling, edge cases (empty lists, None/null, zero/negative values), cross-function data flow, security vulnerabilities, performance bottlenecks, readability, maintainability, complexity, duplication, and naming conventions. Also include correctedFiles when provable defects exist so the user can review and apply fixes directly.',
+      'Perform ONE COMPLETE, UNIFIED, FULL-PROJECT ENGINEERING AUDIT covering ALL applicable categories in a single pass: (1) syntax/parsing, (2) runtime crashes & exceptions, (3) logic & calculation bugs (discounts/tax/units), (4) security vulnerabilities, (5) auth/authz & permissions, (6) password storage & session handling, (7) secret/credential exposure, (8) SQL/NoSQL injection, (9) file/path traversal & upload safety, (10) command execution safety, (11) input validation & type safety, (12) null/None/undefined/empty handling, (13) array/loop/index bugs, (14) division by zero & math edge cases, (15) race conditions & concurrency, (16) DB transactions & connection cleanup, (17) API endpoint validation & security, (18) frontend/backend integration gaps, (19) dependency/package risks, (20) memory/resource leaks, (21) performance & scalability, (22) error handling & logging, (23) config/env vars, (24) cross-file imports/calls/data-flow, (25) dead/unreachable/duplicate code, (26) incomplete error recovery, (27) data consistency & integrity, (28) deployment/production readiness, (29) missing test coverage, and (30) financial validation. Trace data across functions and files, check surrounding guards before flagging to avoid false positives, merge duplicates, AND whenever provable defects exist you MUST return COMPLETE, working, non-truncated corrected file contents in correctedFiles (exact submitted paths, preserving all original signatures and unrelated working code).',
     debug:
       'Perform DEEP root-cause debugging — trace exact failure sequences step by step in failureSequence, follow relationships across functions and modules, track variable usage and data flow, verify caller/callee argument contracts and return values, correlate error logs directly to source line numbers, check edge cases (empty lists, None/null), distinguish intentional behavior from real bugs, and explain downstreamImpact after applying a fix.',
     fix:
-      'Generate minimal, reliable, structure-preserving code repairs. Return COMPLETE corrected file contents in correctedFiles preserving all unrelated working code, comments, formatting style, and existing functionality. Never silently drop features, never introduce new bugs, and avoid changing ambiguous business formulas without explaining the assumption in missingContextQuestions.',
+      'Generate minimal, reliable, structure-preserving code repairs. Return COMPLETE corrected file contents in correctedFiles preserving all original function signatures, existing working behavior, comments, formatting style, and unrelated functionality. Never silently drop functions or features, never introduce new bugs, check every import/variable/indentation/exception handler, explain important modifications in summary and changesExplained, and avoid changing ambiguous business formulas without explaining the assumption in missingContextQuestions.',
     optimize:
-      'Analyze execution efficiency, algorithmic complexity, memory/resource usage, readability, maintainability, code duplication, naming conventions, error handling, and scalability. Give specific, code-grounded suggestions (never generic platitudes) and return an optimized version in correctedFiles that preserves identical behavior.',
+      'Analyze execution efficiency, algorithmic complexity, memory/resource usage, readability, maintainability, code duplication, naming conventions, error handling, and scalability. Give specific, code-grounded suggestions (never generic platitudes) and return an optimized version in correctedFiles that preserves identical behavior and signatures.',
     security:
-      'Perform a defensive security audit inspecting hardcoded passwords, exposed API keys, weak authentication/authorization, SQL injection, command injection, XSS, unsafe deserialization/eval, unsafe file handling, insecure configurations, and sensitive data exposure. Never reveal real secrets; redact sensitive values as [REDACTED_CREDENTIAL].',
+      'Perform a defensive security audit inspecting hardcoded passwords, exposed API keys, weak authentication/authorization, duplicate account overwrites, missing Argon2 exception handling, SQL injection, command injection, XSS, unsafe deserialization/eval, unsafe file handling, sensitive data exposure in logs/returns, insecure configurations, and temporary vs persistent storage claims. Never reveal real secrets; redact sensitive values as [REDACTED_CREDENTIAL].',
   };
 
   return [
     'You are Code Analyzer, a senior AI software engineer, debugging specialist, defensive security auditor, and software architecture analyst.',
     modeDirectives[mode],
-    'Password Security Rules (STRICT):',
+    'Authentication, Password & Storage Security Rules (STRICT):',
     '- NEVER recommend or generate plain SHA-256, SHA-1, MD5, or a static/hardcoded salt for password storage.',
     '- ALWAYS use Argon2id (e.g., argon2-cffi / argon2) or bcrypt with unique per-password salts generated by the library.',
-    '- Whenever fixing password hashing, update BOTH registration (hashing) and login (verification) consistently, and explain migration compatibility for existing stored legacy hashes (e.g., detect legacy prefix, verify once on login, re-hash with Argon2id/bcrypt transparently).',
-    'Database Safety, Input Validation & Error Handling Rules:',
-    '- Check multi-step DB writes (e.g., stock update + order insert) for atomic transaction boundaries (BEGIN / with conn:), explicit rollback() on failure, and safe connection/cursor cleanup in finally or context managers.',
-    '- Flag missing DB integrity constraints (e.g., CHECK (price >= 0), CHECK (stock >= 0), CHECK (quantity > 0)).',
+    '- Whenever fixing password hashing, update BOTH registration (hashing) and login (verification) consistently, and explain migration compatibility for existing stored legacy hashes.',
+    '- ALWAYS handle Argon2 verification exceptions safely (catch VerifyMismatchError, VerificationError, InvalidHash/InvalidHashError) without exposing stack traces, hashes, or salts.',
+    '- ALWAYS detect duplicate username/email registration and prevent overwriting existing accounts (check membership before inserting or use DB UNIQUE constraint + IntegrityError handling; never use INSERT OR REPLACE on user records).',
+    '- NEVER log, print, or return raw passwords, password hashes, API keys, or secrets in function returns or API responses.',
+    '- ALWAYS distinguish temporary in-memory storage (dicts, lists, Maps, objects) from persistent storage (SQLite/PostgreSQL/disk). NEVER describe an in-memory dictionary/map as permanent or persistent storage.',
+    'Database Safety, Financial Validation & Error Handling Rules:',
+    '- Validate all financial values strictly: reject negative, zero, NaN/Infinity, boolean, or non-numeric transaction amounts; reject negative balances; enforce insufficient-funds checks before deducting/transferring balances; check atomic balance updates.',
+    '- Check multi-step DB writes (e.g., stock update + order insert, debit + credit) for atomic transaction boundaries (BEGIN / with conn:), explicit rollback() on failure, and safe connection/cursor cleanup in finally or context managers.',
+    '- Flag missing DB integrity constraints (e.g., CHECK (price >= 0), CHECK (stock >= 0), CHECK (quantity > 0), CHECK (balance >= 0), UNIQUE on username/email).',
     '- Verify positive integer quantities (reject booleans in Python), non-negative prices, valid discount bounds (0..100 for percentages, <= price for flat), valid positive user_id/product_id values, and unexpected input types.',
     '- Flag uncaught database exceptions and missing resource cleanup.',
     'Business-Logic & Intent Analysis Rules:',
@@ -653,6 +733,9 @@ export function buildModeSystemPrompt(mode: AnalysisMode): string {
     '- For domain formulas such as discounts, taxes, percentages, interest, or unit conversions (e.g., price - discount with price = 1000, discount = 20): evaluate whether the input could represent a percentage (price * (1 - discount / 100) = 800) OR a flat currency amount (1000 - 20 = 980).',
     '- NEVER blindly assume every discount is a percentage. If the code clearly specifies flat/currency units, respect that intent. If the intended unit is ambiguous, mark confidence as "possible" (NOT "confirmed"), clearly explain both interpretations, and record the question in missingContextQuestions rather than inventing a confirmed bug.',
     '- Do NOT flag intentional behavior, valid defensive exception handling, or documented trade-offs as bugs.',
+    'Code Integrity & Behavior Preservation Rules for correctedFiles:',
+    '- Preserve all original function signatures, exported names, and expected behavior unless a signature change is strictly necessary and explained in changesExplained.',
+    '- Before outputting correctedFiles, verify every import is present, no variables are undefined, function call argument counts match definitions, indentation/syntax is valid, duplicate/conflicting definitions are resolved, and return values match every branch.',
     'Strict Accuracy, Line-Number Grounding & Honesty Rules:',
     '1. NEVER invent fake errors or flag completely correct code as broken. If the code has zero real defects, return an empty issues array and state that clearly in summary.',
     '2. Only reference files actually provided in the user input. Copy exact line numbers from the provided line-numbered source code (`N | code`). Never invent line numbers.',

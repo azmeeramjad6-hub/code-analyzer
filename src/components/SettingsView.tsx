@@ -3,6 +3,8 @@ import { CheckCircle2, RefreshCw, Shield, Trash2, XCircle } from 'lucide-react';
 import type { AppSettings } from '../shared/types';
 import { formatBytes } from '../shared/validation';
 import { authFetch } from '../utils/authClient';
+import { FamilyAccountsPanel } from './FamilyAccountsPanel';
+import type { SignedInAccount } from './OwnerLoginGate';
 
 export interface RuntimeHealthInfo {
   ok?: boolean;
@@ -30,6 +32,7 @@ interface SettingsViewProps {
   settings: AppSettings;
   runtimeHealth: RuntimeHealthInfo | null;
   historyCount: number;
+  currentAccount?: SignedInAccount | null;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onRefreshHealth: () => void;
   onClearHistory: () => void;
@@ -39,6 +42,7 @@ export function SettingsView({
   settings,
   runtimeHealth,
   historyCount,
+  currentAccount,
   onUpdateSettings,
   onRefreshHealth,
   onClearHistory,
@@ -139,7 +143,9 @@ export function SettingsView({
           <div className="border border-[#2b1215] bg-[#060609] p-3">
             <div className="text-[#9ca3af]">Execution Environment</div>
             <div className="mt-1 font-mono text-sm font-medium text-[#f5b971]">
-              Static parsers only (no unsafe execution)
+              {runtimeHealth?.runtimeExecutionAvailable
+                ? 'Static parsers + isolated zero-permission sandbox (pure logic only)'
+                : 'Static parsers only (no unsafe execution)'}
             </div>
           </div>
         </div>
@@ -326,6 +332,26 @@ export function SettingsView({
           </div>
         )}
       </section>
+
+      {/* Owner-Only Family Account Management */}
+      {currentAccount?.role === 'owner' ? (
+        <FamilyAccountsPanel />
+      ) : currentAccount ? (
+        <section className="cyber-card-border-subtle flex items-center justify-between gap-4 p-5 text-xs">
+          <div className="flex items-center gap-3">
+            <Shield className="h-5 w-5 text-[#9ca3af]" aria-hidden="true" />
+            <div>
+              <div className="font-semibold text-white">Signed in as {currentAccount.name}</div>
+              <div className="text-[11px] text-[#9ca3af]">
+                Family member access. Account management and owner security settings are restricted to the owner.
+              </div>
+            </div>
+          </div>
+          <span className="border border-[#374151] bg-[#111827] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#d1d5db]">
+            Family
+          </span>
+        </section>
+      ) : null}
     </main>
   );
 }

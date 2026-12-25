@@ -102,8 +102,40 @@ test('Scenario 6: Empty collection average warns when unguarded and stays quiet 
     'python',
     'def avg(items):\n    if len(items) == 0:\n        return 0\n    return sum(items) / len(items)\n'
   );
+  const guardedMinLenAndMultiline = makeFile(
+    'sensor_stats.py',
+    'python',
+    [
+      'def summarize(values):',
+      '    if not values:',
+      '        return {"count": 0, "avg": 0}',
+      '    total = sum(values)',
+      '    low = min(values)',
+      '    high = max(values)',
+      '    return {',
+      '        "count": len(values),',
+      '        "min": low,',
+      '        "max": high,',
+      '        "avg": sum(values) / len(values),',
+      '    }',
+      '',
+      'def is_stable(vals):',
+      '    if len(vals) < 3:',
+      '        return False, 0',
+      '    spread = max(vals) - min(vals)',
+      '    return spread < (0.02 * max(abs(sum(vals)/len(vals)), 1)), spread',
+    ].join('\n')
+  );
+  const crossFunctionLeakCheck = makeFile(
+    'two_funcs.py',
+    'python',
+    'def safe(a):\n    if not a:\n        return 0\n    return sum(a) / len(a)\n\ndef unsafe(b):\n    return sum(b) / len(b)\n'
+  );
   assert.ok(runLocalStaticRules([unguarded]).some((i) => i.title.toLowerCase().includes('empty collection')));
   assert.equal(runLocalStaticRules([guarded]).length, 0);
+  assert.equal(runLocalStaticRules([guardedMinLenAndMultiline]).length, 0);
+  const crossIssues = runLocalStaticRules([crossFunctionLeakCheck]);
+  assert.ok(crossIssues.some((i) => i.lineNumber === 7 && i.title.toLowerCase().includes('empty collection')));
 });
 
 test('Scenario 7: Python AST catches missing return paths (implicit None)', async () => {

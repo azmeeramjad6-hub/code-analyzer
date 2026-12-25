@@ -1,14 +1,24 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, CheckCircle2, Copy, Download, FileDiff, Loader2, ShieldCheck, XCircle } from 'lucide-react';
 import { computeLineDiff } from '../shared/diffUtils';
 import { hasFileChangedSinceAnalysis } from '../shared/issueValidator';
-import type { CodeIssue, CorrectedFileOutput, ProjectFile, StaticCheckResult } from '../shared/types';
+import type {
+  CodeIssue,
+  CorrectedFileOutput,
+  FixConfidenceStatus,
+  FixValidationReport,
+  ProjectFile,
+  RuntimeTestOutcome,
+  StaticCheckResult,
+} from '../shared/types';
 import { authFetch } from '../utils/authClient';
-import { downloadTextFile } from '../utils/exportUtils';
+import { copyTextSafe, downloadTextFile } from '../utils/exportUtils';
 
 interface DiffViewerProps {
   files: ProjectFile[];
   correctedFiles: CorrectedFileOutput[];
+  fixValidation?: FixValidationReport;
+  onOpenReport?: () => void;
   onApplyCorrectedFile: (path: string, content: string, force?: boolean) => void;
   onApplyAllFixes: (force?: boolean) => void;
   onDownloadAllRepaired: () => void;
@@ -18,13 +28,21 @@ interface RecheckOutcome {
   syntaxCheck: StaticCheckResult;
   remainingIssues: CodeIssue[];
   executed: boolean;
+  runtimeTests?: RuntimeTestOutcome[];
+  runtimeSummary?: string;
+  confidence?: FixConfidenceStatus;
+  confidenceReason?: string;
   verificationState?: string;
+  validationWarnings?: string[];
+  behaviorPreservation?: FixValidationReport['originalBehaviorPreservation'] | null;
   note: string;
 }
 
 export function DiffViewer({
   files,
   correctedFiles,
+  fixValidation,
+  onOpenReport,
   onApplyCorrectedFile,
   onApplyAllFixes,
   onDownloadAllRepaired,
@@ -36,6 +54,16 @@ export function DiffViewer({
   const [recheckByPath, setRecheckByPath] = useState<Record<string, RecheckOutcome>>({});
   const [recheckError, setRecheckError] = useState<string | null>(null);
   const [confirmOverwritePath, setConfirmOverwritePath] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (correctedFiles.length === 0) {
+      setSelectedPath('');
+      return;
+    }
+    if (!correctedFiles.some((f) => f.path === selectedPath)) {
+      setSelectedPath(correctedFiles[0].path);
+    }
+  }, [correctedFiles, selectedPath]);
 
   const activeCorrection = useMemo(
     () => correctedFiles.find((f) => f.path === selectedPath) ?? correctedFiles[0] ?? null,
@@ -76,7 +104,7 @@ export function DiffViewer({
 
   const handleCopy = async () => {
     if (!activeCorrection) return;
-    await navigator.clipboard.writeText(activeCorrection.content);
+    await copyTextSafe(activeCorrection.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -86,23 +114,24 @@ export function DiffViewer({
     setIsRechecking(true);
     setRecheckError(null);
     try {
-      const resp = await authFetch('/api/recheck-fix', {
+      const resp = await authFetch('/api/validate-fix', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           path: activeCorrection.path,
           language: originalFile.language,
           content: activeCorrection.content,
+          originalContent: originalFile.content,
         }),
       });
       const data = await resp.json();
       if (!resp.ok) {
-        setRecheckError(data.error || 'Could not recheck corrected file.');
+        setRecheckError(data.error || 'Could not validate corrected file.');
         return;
       }
       setRecheckByPath((prev) => ({ ...prev, [activeCorrection.path]: data as RecheckOutcome }));
     } catch (err) {
-      setRecheckError(err instanceof Error ? err.message : 'Recheck request failed.');
+      setRecheckError(err instanceof Error ? err.message : 'Validation request failed.');
     } finally {
       setIsRechecking(false);
     }
@@ -155,6 +184,37 @@ export function DiffViewer({
       {activeCorrection && diff && (
         <>
           <div className="space-y-2 border-b border-[#2b1215] bg-[#0b0708] px-3 py-2.5">
+            {fixValidation && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border border-[#2b1215] bg-[#07070b] px-2.5 py-1.5 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`border px-2 py-0.5 font-display text-[10px] font-bold tracking-wider ${
+                      fixValidation.finalFixConfidence === 'VERIFIED'
+                        ? 'border-[#1f7a44] bg-[#082012] text-[#4ade80]'
+                        : fixValidation.finalFixConfidence === 'FAILED'
+                        ? 'border-[#b91c1c] bg-[#2d090e] text-[#fca5a5]'
+                        : 'border-[#b45309] bg-[#211407] text-[#fcd34d]'
+                    }`}
+                  >
+                    {fixValidation.finalFixConfidence}
+                  </span>
+                  <span className="text-[#d1d5db] tabular-nums">
+                    {fixValidation.issuesResolved.length} resolved · {fixValidation.issuesRemaining.length} remaining ·{' '}
+                    {fixValidation.newIssuesIntroduced.length} new
+                  </span>
+                </div>
+                {onOpenReport && (
+                  <button
+                    type="button"
+                    onClick={onOpenReport}
+                    className="text-[11px] font-medium text-[#fca5a5] underline-offset-2 hover:text-white hover:underline"
+                  >
+                    Full Validation Report
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-start justify-between gap-2">
               <p className="min-w-0 flex-1 text-xs text-[#d1d5db]">{activeCorrection.summary}</p>
               {activeCorrection.syntaxStatus === 'passed' && (
@@ -170,6 +230,14 @@ export function DiffViewer({
                 </span>
               )}
             </div>
+
+            {activeCorrection.changesExplained && activeCorrection.changesExplained.length > 0 && (
+              <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-[#9ca3af]">
+                {activeCorrection.changesExplained.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            )}
 
             {activeCorrection.validationWarnings && activeCorrection.validationWarnings.length > 0 && (
               <div className="space-y-1 border border-[#7c2d12] bg-[#1f0d06] px-2.5 py-2 text-[11px] text-[#fdba74]">
@@ -238,7 +306,7 @@ export function DiffViewer({
                   ) : (
                     <ShieldCheck className="h-3 w-3" aria-hidden="true" />
                   )}
-                  Syntax Check
+                  Validate Fix
                 </button>
                 <button
                   type="button"
@@ -285,7 +353,7 @@ export function DiffViewer({
 
             {activeRecheck && (
               <div className="border border-[#2b1215] bg-[#050507] p-2.5 text-[11px] space-y-1">
-                <div className="flex items-center gap-1.5 font-medium">
+                <div className="flex flex-wrap items-center gap-1.5 font-medium">
                   {activeRecheck.syntaxCheck.status === 'failed' ? (
                     <>
                       <XCircle className="h-3.5 w-3.5 text-[#ff2e3d]" aria-hidden="true" />
@@ -301,8 +369,31 @@ export function DiffViewer({
                   <span className="text-[#d1d5db] tabular-nums">
                     {activeRecheck.remainingIssues.length} static alert(s)
                   </span>
+                  {activeRecheck.confidence && (
+                    <>
+                      <span aria-hidden="true" className="text-[#4a1218]">·</span>
+                      <span className="font-mono text-white">{activeRecheck.confidence}</span>
+                    </>
+                  )}
                 </div>
                 <p className="text-[#9ca3af]">{activeRecheck.syntaxCheck.message}</p>
+                {activeRecheck.behaviorPreservation && (
+                  <p className="text-[#d1d5db]">
+                    Behavior [{activeRecheck.behaviorPreservation.status.toUpperCase()}]: {activeRecheck.behaviorPreservation.summary}
+                  </p>
+                )}
+                {activeRecheck.validationWarnings && activeRecheck.validationWarnings.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-4 text-[#fca5a5]">
+                    {activeRecheck.validationWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+                {activeRecheck.runtimeTests && activeRecheck.runtimeTests.length > 0 && (
+                  <p className="text-[#d1d5db]">
+                    Sandbox [{activeRecheck.runtimeTests[0].status.toUpperCase()}]: {activeRecheck.runtimeTests[0].details}
+                  </p>
+                )}
                 <p className="text-[#6b7280]">{activeRecheck.note}</p>
               </div>
             )}

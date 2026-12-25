@@ -65,14 +65,87 @@ export interface CodeIssue {
   applied?: boolean;
 }
 
+export type FixConfidenceStatus =
+  | 'VERIFIED'
+  | 'PARTIALLY VERIFIED'
+  | 'UNVERIFIED'
+  | 'FAILED';
+
 export interface CorrectedFileOutput {
   path: string;
   content: string;
   summary: string;
+  changesExplained?: string[];
   baseHash?: string;
+  applied?: boolean;
   syntaxStatus?: 'passed' | 'failed' | 'unsupported';
   syntaxMessage?: string;
   validationWarnings?: string[];
+}
+
+export interface RuntimeTestOutcome {
+  filePath: string;
+  name: string;
+  status: 'passed' | 'failed' | 'skipped' | 'unavailable';
+  details: string;
+  durationMs?: number;
+}
+
+export interface BehaviorPreservationReport {
+  status: 'preserved' | 'modified-safely' | 'behavior-changed' | 'incomplete';
+  summary: string;
+  preservedFunctions: string[];
+  missingFunctions: string[];
+  signatureChanges: Array<{
+    filePath: string;
+    name: string;
+    original: string;
+    corrected: string;
+  }>;
+  dependencyChanges: Array<{
+    filePath: string;
+    removed: string[];
+    added: string[];
+  }>;
+  notes: string[];
+}
+
+export interface FixValidationReport {
+  originalIssuesDetected: CodeIssue[];
+  issuesResolved: CodeIssue[];
+  issuesRemaining: CodeIssue[];
+  newIssuesIntroduced: CodeIssue[];
+  codeIntegrityStatus: {
+    status: 'passed' | 'warnings' | 'failed';
+    summary: string;
+    checks: Array<{ name: string; status: 'passed' | 'warning' | 'failed'; detail: string }>;
+  };
+  securityValidationStatus: {
+    status: 'passed' | 'warnings' | 'failed';
+    summary: string;
+    checks: string[];
+    warnings: string[];
+  };
+  runtimeTestsPerformed: {
+    executed: boolean;
+    environment: string;
+    summary: string;
+    tests: RuntimeTestOutcome[];
+  };
+  staticAnalysisResults: {
+    originalStaticCount: number;
+    correctedStaticCount: number;
+    syntaxPassedCount: number;
+    syntaxFailedCount: number;
+    syntaxUnsupportedCount: number;
+    checks: StaticCheckResult[];
+  };
+  originalBehaviorPreservation: BehaviorPreservationReport;
+  reanalysisAttempts: number;
+  repairRetriesUsed: number;
+  reanalysisEngine: 'ai+static' | 'static-only';
+  finalFixConfidence: FixConfidenceStatus;
+  confidenceReason: string;
 }
 
 export interface StaticCheckResult {
@@ -133,6 +206,19 @@ export interface AnalysisChunkProgress {
   lastError?: string;
 }
 
+export interface OnePassAuditSummary {
+  overallSecurityAssessment: string;
+  productionReadiness: 'ready' | 'conditional' | 'not-ready';
+  productionReadinessReason: string;
+  categoriesCompleted: string[];
+  categoriesUnavailable: string[];
+  filesInspectedCount: number;
+  filesSkipped: Array<{ path: string; reason: string }>;
+  duplicatesRemoved: number;
+  falsePositiveAssessment: string;
+  fixReadinessNote: string;
+}
+
 export interface AnalysisResult {
   id: string;
   timestamp: string;
@@ -156,6 +242,8 @@ export interface AnalysisResult {
   healthScore: number | null;
   healthBasis: string;
   comparison?: AnalysisComparison;
+  fixValidation?: FixValidationReport;
+  unifiedAudit?: OnePassAuditSummary;
   chunkProgress?: AnalysisChunkProgress;
 }
 
