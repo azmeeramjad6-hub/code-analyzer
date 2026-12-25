@@ -1,8 +1,6 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, RefreshCw, Shield, Trash2, XCircle } from 'lucide-react';
+import { useState } from 'react';
+import { Shield, Trash2 } from 'lucide-react';
 import type { AppSettings } from '../shared/types';
-import { formatBytes } from '../shared/validation';
-import { authFetch } from '../utils/authClient';
 import { FamilyAccountsPanel } from './FamilyAccountsPanel';
 import type { SignedInAccount } from './OwnerLoginGate';
 
@@ -40,41 +38,17 @@ interface SettingsViewProps {
 
 export function SettingsView({
   settings,
-  runtimeHealth,
+  runtimeHealth: _runtimeHealth,
   historyCount,
   currentAccount,
   onUpdateSettings,
-  onRefreshHealth,
+  onRefreshHealth: _onRefreshHealth,
   onClearHistory,
 }: SettingsViewProps) {
-  const [models, setModels] = useState<string[]>([]);
-  const [loadingModels, setLoadingModels] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [modelError, setModelError] = useState<string | null>(null);
 
-  const fetchModels = async () => {
-    setLoadingModels(true);
-    setModelError(null);
-    try {
-      const resp = await authFetch('/api/models');
-      const data = await resp.json();
-      if (!resp.ok) {
-        setModelError(data.error || 'Could not retrieve model list from provider.');
-        return;
-      }
-      setModels(Array.isArray(data.models) ? data.models : []);
-    } catch {
-      setModelError('Network error while checking available models.');
-    } finally {
-      setLoadingModels(false);
-    }
-  };
-
-  useEffect(() => {
-    if (runtimeHealth?.aiConfigured) {
-      fetchModels();
-    }
-  }, [runtimeHealth?.aiConfigured]);
+  void _runtimeHealth;
+  void _onRefreshHealth;
 
   return (
     <main className="mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-6">
@@ -82,115 +56,10 @@ export function SettingsView({
         <div>
           <h2 className="font-display text-2xl font-bold text-white">Settings</h2>
           <p className="mt-1 text-xs text-[#9ca3af]">
-            AI provider configuration, editor preferences, theme detailing, and saved history management.
+            Editor preferences, theme detailing, and saved history management.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            onRefreshHealth();
-            fetchModels();
-          }}
-          className="cyber-btn-sm inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loadingModels ? 'animate-spin' : ''}`} aria-hidden="true" />
-          Refresh Status
-        </button>
       </div>
-
-      {/* AI Provider & Connection Status */}
-      <section className="cyber-card-border-subtle space-y-4 p-5">
-        <div className="flex items-center justify-between gap-2 border-b border-[#2b1215] pb-3">
-          <h3 className="font-display text-base font-semibold text-white">AI Provider &amp; Model Status</h3>
-          <span
-            className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-              runtimeHealth?.aiConfigured ? 'text-[#22c55e]' : 'text-[#f87171]'
-            }`}
-          >
-            {runtimeHealth?.aiConfigured ? (
-              <>
-                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                Connected
-              </>
-            ) : (
-              <>
-                <XCircle className="h-4 w-4" aria-hidden="true" />
-                Not Connected
-              </>
-            )}
-          </span>
-        </div>
-
-        <div className="grid gap-3 text-xs sm:grid-cols-2">
-          <div className="border border-[#2b1215] bg-[#060609] p-3">
-            <div className="text-[#9ca3af]">API Provider</div>
-            <div className="mt-1 font-mono text-sm font-medium text-white">
-              {runtimeHealth?.providerLabel ?? 'Groq / DeepSeek'}
-            </div>
-          </div>
-          <div className="border border-[#2b1215] bg-[#060609] p-3">
-            <div className="text-[#9ca3af]">Active Key Variable</div>
-            <div className="mt-1 font-mono text-sm font-medium text-white">
-              {runtimeHealth?.keySourceEnv ?? 'GROQ_API_KEY'} (server-side, masked)
-            </div>
-          </div>
-          <div className="border border-[#2b1215] bg-[#060609] p-3">
-            <div className="text-[#9ca3af]">Default Server Model</div>
-            <div className="mt-1 font-mono text-sm font-medium text-[#fca5a5]">
-              {runtimeHealth?.model ?? 'Auto-selected'}
-            </div>
-          </div>
-          <div className="border border-[#2b1215] bg-[#060609] p-3">
-            <div className="text-[#9ca3af]">Execution Environment</div>
-            <div className="mt-1 font-mono text-sm font-medium text-[#f5b971]">
-              {runtimeHealth?.runtimeExecutionAvailable
-                ? 'Static parsers + isolated zero-permission sandbox (pure logic only)'
-                : 'Static parsers only (no unsafe execution)'}
-            </div>
-          </div>
-        </div>
-
-        {runtimeHealth?.keyHint && (
-          <p className="border border-[#5e1118] bg-[#1a090c] px-3 py-2 text-xs text-[#fca5a5]">
-            {runtimeHealth.keyHint}
-          </p>
-        )}
-
-        <div className="space-y-1.5">
-          <label htmlFor="preferred-model" className="block text-xs font-medium text-[#d1d5db]">
-            Preferred Model Override
-          </label>
-          <select
-            id="preferred-model"
-            value={settings.preferredModel}
-            onChange={(e) => onUpdateSettings({ preferredModel: e.target.value })}
-            className="w-full border border-[#4a1218] bg-[#050507] px-3 py-2 font-mono text-xs text-white focus:border-[#ff2e3d] focus:outline-none sm:max-w-md"
-          >
-            <option value="">Auto-select best available model ({runtimeHealth?.model ?? 'default'})</option>
-            {models.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-          </select>
-          {modelError && <p className="text-[11px] text-[#fca5a5]">{modelError}</p>}
-          <p className="text-[11px] text-[#6b7280]">
-            Complete API credentials are never stored in browser code or displayed in the interface. Configure keys inside AI Studio&apos;s Settings &gt; Secrets panel (<span className="font-mono text-[#9ca3af]">GROQ_API_KEY</span> or <span className="font-mono text-[#9ca3af]">DEEPSEEK_API_KEY</span>).
-          </p>
-        </div>
-
-        {runtimeHealth?.limits && (
-          <div className="flex flex-wrap items-center gap-3 border-t border-[#2b1215] pt-3 text-[11px] text-[#9ca3af] tabular-nums">
-            <span>Max files: {runtimeHealth.limits.maxFileCount}</span>
-            <span aria-hidden="true">·</span>
-            <span>Single file: {formatBytes(runtimeHealth.limits.maxSingleFileBytes)}</span>
-            <span aria-hidden="true">·</span>
-            <span>Total upload: {formatBytes(runtimeHealth.limits.maxTotalBytes)}</span>
-            <span aria-hidden="true">·</span>
-            <span>ZIP archive: {formatBytes(runtimeHealth.limits.maxZipBytes)}</span>
-          </div>
-        )}
-      </section>
 
       {/* Editor Preferences */}
       <section className="cyber-card-border-subtle space-y-4 p-5">
